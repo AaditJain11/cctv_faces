@@ -1,7 +1,8 @@
-﻿import csv
 import os
+import sys
 import time
 import cv2
+import db
 import faces
 
 # Where to read video frames from (a file path now, an RTSP address in stage S7).
@@ -13,8 +14,17 @@ CLIP_FILE = "test.mp4"
 # Folder holding one subfolder per enrolled person, e.g. known/Asha/1.jpg.
 KNOWN_FOLDER = "known"
 
-# CSV file where stage S4 logs every face's best match score for threshold tuning.
-SCORES_CSV_PATH = os.path.join("data", "scores.csv")
+# Folder holding the SQLite database and saved face/frame pictures.
+DATA_FOLDER = "data"
+
+# SQLite database file path inside data/.
+DB_PATH = os.path.join(DATA_FOLDER, "app.db")
+
+# Folder for saved face crop thumbnails shown in the gallery.
+FACES_FOLDER = os.path.join(DATA_FOLDER, "faces")
+
+# Folder for full frames saved when a person starts a new appearance.
+FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
 
 # Path to the YuNet face detector model file inside models/.
 DETECTOR_MODEL_PATH = os.path.join("models", "face_detection_yunet_2026may.onnx")
@@ -22,7 +32,7 @@ DETECTOR_MODEL_PATH = os.path.join("models", "face_detection_yunet_2026may.onnx"
 # Path to the SFace face recognizer model file inside models/.
 RECOGNIZER_MODEL_PATH = os.path.join("models", "face_recognition_sface_2021dec.onnx")
 
-# Minimum cosine similarity score (0 to 1) to call a face Known.
+# Minimum cosine similarity score (0 to 1) to call a face a match (tuned in stage S4).
 MATCH_THRESHOLD = 0.45
 
 # Minimum confidence score (0 to 1) for YuNet to count a box as a face.
@@ -30,6 +40,9 @@ DETECT_SCORE = 0.85
 
 # Ignore detected faces narrower or shorter than this many pixels (too blurry).
 MIN_FACE_PIXELS = 40
+
+# Seconds a person must be gone before a new appearance is recorded.
+NEW_APPEARANCE_GAP_SECONDS = 5
 
 # How often (in seconds) to recalculate and print the frames-per-second speed.
 FPS_REPORT_SECONDS = 1.0
@@ -47,6 +60,12 @@ UNKNOWN_COLOR = (0, 0, 255)
 FPS_TEXT_COLOR = (0, 255, 0)
 
 
+def ensure_data_folders():
+    """Create data/faces and data/frames folders if they do not exist yet."""
+    os.makedirs(FACES_FOLDER, exist_ok=True)
+    os.makedirs(FRAMES_FOLDER, exist_ok=True)
+
+
 def open_video(source):
     """Open the video source or stop with a clear message if it fails."""
     capture = cv2.VideoCapture(source)
@@ -57,59 +76,110 @@ def open_video(source):
     return capture
 
 
-def open_scores_file(csv_path):
-    """Create data/ if needed and open scores.csv with its header row."""
-    folder = os.path.dirname(csv_path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    # newline="" prevents blank lines between rows on Windows.
-    score_file = open(csv_path, "w", newline="", encoding="utf-8")
-    score_writer = csv.writer(score_file)
-    score_writer.writerow(["frame_number", "clip_seconds", "best_known_name", "score", "label"])
-    return score_file, score_writer
+def save_face_crop(frame, face, person_id):
+    """Crop a face from frame, save it under data/faces/, and return its relative path."""
+    frame_height, frame_width = frame.shape[:2]
+    left = max(0, int(face[0]))
+    top = max(0, int(face[1]))
+    right = min(frame_width, left + int(face[2]))
+    bottom = min(frame_height, top + int(face[3]))
+
+    crop = frame[top:bottom, left:right]
+    filename = f"face_{person_id}.jpg"
+    cv2.imwrite(os.path.join(FACES_FOLDER, filename), crop)
+    return f"faces/{filename}"
 
 
-def load_known_people(known_folder, detector, recognizer):
-    """Load enrolment photos from known/<name>/ and return (name, fingerprint) pairs."""
+def save_full_frame(frame, person_id, clip_seconds):
+    """Save the full frame under data/frames/ and return its relative path."""
+    tenth_seconds = int(clip_seconds * 10)
+    filename = f"frame_{person_id}_{tenth_seconds}.jpg"
+    cv2.imwrite(os.path.join(FRAMES_FOLDER, filename), frame)
+    return f"frames/{filename}"
+
+
+def sync_known_people_to_db(known_folder, detector, recognizer):
+    """Store new known/ people into SQLite once and return all known fingerprints."""
     if not os.path.isdir(known_folder):
         print(f"Error: '{known_folder}/' folder not found.")
         raise SystemExit(1)
 
-    known_people = []
-    person_count = 0
     for person_name in sorted(os.listdir(known_folder)):
         person_dir = os.path.join(known_folder, person_name)
         if not os.path.isdir(person_dir):
             continue
+        # Skip people already stored in the database on an earlier run.
+        if db.get_person_by_name(DB_PATH, person_name) is not None:
+            continue
 
-        loaded_for_person = 0
+        saved_samples = []
         for filename in sorted(os.listdir(person_dir)):
             if not filename.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
                 continue
-            image_path = os.path.join(person_dir, filename)
-            image = cv2.imread(image_path)
+            image = cv2.imread(os.path.join(person_dir, filename))
             if image is None:
                 continue
-
             found_faces = faces.detect_faces(detector, image, MIN_FACE_PIXELS)
             if not found_faces:
-                print(f"Warning: no face found in '{image_path}', skipping.")
                 continue
-
             fingerprint = faces.make_fingerprint(recognizer, image, found_faces[0])
-            known_people.append((person_name, fingerprint))
-            loaded_for_person = loaded_for_person + 1
+            saved_samples.append((image, found_faces[0], fingerprint))
 
-        if loaded_for_person > 0:
-            person_count = person_count + 1
+        if saved_samples:
+            person_id = db.add_person(DB_PATH, person_name, "known", "")
+            first_image, first_face, _ = saved_samples[0]
+            crop_path = save_face_crop(first_image, first_face, person_id)
+            db.update_person_crop(DB_PATH, person_id, crop_path)
+            for _, _, fingerprint in saved_samples:
+                db.add_fingerprint(DB_PATH, person_id, fingerprint)
 
+    known_people = db.load_fingerprints_by_kind(DB_PATH, "known")
     if not known_people:
         print(f"Error: '{known_folder}/' is empty or has no readable face photos.")
         print("Add folders like known/Asha/1.jpg with clear face photos first.")
         raise SystemExit(1)
 
-    print(f"Loaded {len(known_people)} photo(s) for {person_count} known person(s).")
+    print(f"Loaded {len(known_people)} known fingerprint(s) from database.")
     return known_people
+
+
+def best_person_match(fingerprint, people_with_ids):
+    """Find the closest (person_id, name, score) from [(id, name, vector), ...]."""
+    best_id = None
+    best_name = None
+    best_score = 0.0
+
+    for person_id, person_name, stored_fingerprint in people_with_ids:
+        score = faces.cosine_score(fingerprint, stored_fingerprint)
+        if score > best_score:
+            best_score = score
+            best_id = person_id
+            best_name = person_name
+
+    return best_id, best_name, best_score
+
+
+def record_new_unknown(frame, face, fingerprint, unknown_people):
+    """Save a never-before-seen Unknown person to SQLite and return (id, name)."""
+    unknown_number = db.next_unknown_number(DB_PATH)
+    person_name = f"Unknown {unknown_number}"
+    person_id = db.add_person(DB_PATH, person_name, "unknown", "")
+    crop_path = save_face_crop(frame, face, person_id)
+    db.update_person_crop(DB_PATH, person_id, crop_path)
+    db.add_fingerprint(DB_PATH, person_id, fingerprint)
+    unknown_people.append((person_id, person_name, fingerprint))
+    print(f"New person saved: {person_name}")
+    return person_id, person_name
+
+
+def maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen_seconds):
+    """Record a new appearance if this person has been away longer than the gap."""
+    previous_seconds = last_seen_seconds.get(person_id)
+    if previous_seconds is None or abs(clip_seconds - previous_seconds) > NEW_APPEARANCE_GAP_SECONDS:
+        frame_path = save_full_frame(frame, person_id, clip_seconds)
+        db.add_appearance(DB_PATH, person_id, clip_seconds, frame_path)
+        print(f"Saved appearance: {person_name} at {clip_seconds:.1f}s")
+    last_seen_seconds[person_id] = clip_seconds
 
 
 def draw_fps(frame, frames_per_second):
@@ -153,50 +223,53 @@ def handle_frame(
     detector,
     recognizer,
     known_people,
-    frame_number,
+    unknown_people,
+    last_seen_seconds,
     clip_seconds,
-    score_writer,
 ):
-    """Detect faces, log similarity scores, and draw Known or Unknown labels."""
+    """Detect faces, match Known or persistent Unknowns, and record appearances."""
     detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
     for face in detected_faces:
         fingerprint = faces.make_fingerprint(recognizer, frame, face)
-        person_name, score = faces.best_match(fingerprint, known_people)
+        person_id, person_name, score = best_person_match(fingerprint, known_people)
 
-        # Calling a stranger Known is worse than missing someone, so require >= threshold.
-        if person_name is not None and score >= MATCH_THRESHOLD:
-            decision = "Known"
-            label_text = f"{person_name} ({score:.2f})"
+        if person_id is not None and score >= MATCH_THRESHOLD:
             box_color = KNOWN_COLOR
+            label_text = f"{person_name} ({score:.2f})"
         else:
-            decision = "Unknown"
-            label_text = f"Unknown ({score:.2f})"
+            person_id, person_name, score = best_person_match(fingerprint, unknown_people)
+            if person_id is None or score < MATCH_THRESHOLD:
+                person_id, person_name = record_new_unknown(frame, face, fingerprint, unknown_people)
             box_color = UNKNOWN_COLOR
+            label_text = person_name
 
-        print(f"Frame {frame_number} ({clip_seconds:.2f}s): {decision} | best={person_name} score={score:.4f}")
-        score_writer.writerow([frame_number, f"{clip_seconds:.2f}", person_name or "", f"{score:.4f}", decision])
+        maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen_seconds)
         draw_face_label(frame, face, label_text, box_color)
 
 
 def video_loop(source):
-    """Load models and known people, then play the video and log face scores."""
+    """Load models, sync SQLite people, and play video with persistent Unknown IDs."""
+    ensure_data_folders()
+    db.init_db(DB_PATH)
     detector, recognizer = faces.load_models(
         DETECTOR_MODEL_PATH,
         RECOGNIZER_MODEL_PATH,
         DETECT_SCORE,
     )
-    known_people = load_known_people(KNOWN_FOLDER, detector, recognizer)
+    known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
+    unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown")
+    print(f"Loaded {len(unknown_people)} saved Unknown person(s) from database.")
+
     capture = open_video(source)
     # Fall back to 30 fps if a video file or stream does not report its frame rate.
     video_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
-    score_file, score_writer = open_scores_file(SCORES_CSV_PATH)
-
+    last_seen_seconds = {}
     frame_number = 0
     fps_frame_count = 0
     window_start_time = time.time()
     frames_per_second = 0.0
 
-    print(f"Playing '{source}'. Logging scores to '{SCORES_CSV_PATH}'. Press 'q' to quit.")
+    print(f"Playing '{source}'. Press 'q' in the video window to quit.")
 
     while True:
         read_ok, frame = capture.read()
@@ -211,9 +284,9 @@ def video_loop(source):
             detector,
             recognizer,
             known_people,
-            frame_number,
+            unknown_people,
+            last_seen_seconds,
             clip_seconds,
-            score_writer,
         )
 
         fps_frame_count = fps_frame_count + 1
@@ -232,10 +305,14 @@ def video_loop(source):
         if key_pressed == ord("q"):
             break
 
-    score_file.close()
     capture.release()
     cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    video_loop(VIDEO_SOURCE)
+    if "--reset" in sys.argv:
+        db.reset_all(DB_PATH, DATA_FOLDER)
+        ensure_data_folders()
+        print("Cleared data/ and reset the database. known/ was kept.")
+    else:
+        video_loop(VIDEO_SOURCE)
