@@ -1,0 +1,99 @@
+import os
+import cv2
+import numpy as np
+
+
+def load_models(detector_path, recognizer_path, detect_score):
+    """Load YuNet and SFace models or stop with a clear message if missing."""
+    if not os.path.exists(detector_path):
+        print(f"Error: face detector model not found at '{detector_path}'.")
+        print("Download the YuNet .onnx file into your models/ folder first.")
+        raise SystemExit(1)
+
+    if not os.path.exists(recognizer_path):
+        print(f"Error: face recognizer model not found at '{recognizer_path}'.")
+        print("Download the SFace .onnx file into your models/ folder first.")
+        raise SystemExit(1)
+
+    # The empty string is for an old config parameter that ONNX models do not need.
+    # (320, 320) is just a starting size; detect_faces() updates it to match each frame.
+    detector = cv2.FaceDetectorYN.create(detector_path, "", (320, 320), detect_score)
+    recognizer = cv2.FaceRecognizerSF.create(recognizer_path, "")
+    return detector, recognizer
+
+
+def detect_faces(detector, frame, min_face_pixels):
+    """Find all faces in a BGR frame and ignore faces smaller than min_face_pixels."""
+    frame_height, frame_width = frame.shape[:2]
+    # YuNet must know the exact (width, height) of the frame before running detect().
+    detector.setInputSize((frame_width, frame_height))
+
+    # detect() returns (status, raw_faces), where raw_faces is None if no face was found.
+    _, raw_faces = detector.detect(frame)
+    if raw_faces is None:
+        return []
+
+    kept_faces = []
+    for face in raw_faces:
+        # Each face row is: [x, y, width, height, 10 landmark numbers, confidence score].
+        face_width = int(face[2])
+        face_height = int(face[3])
+        # Tiny faces are usually too blurry to recognize reliably, so we skip them.
+        if face_width < min_face_pixels or face_height < min_face_pixels:
+            continue
+        kept_faces.append(face)
+
+    return kept_faces
+
+
+def make_fingerprint(recognizer, frame, face):
+    """Align a detected face and turn it into a 128-number float32 fingerprint."""
+    # alignCrop rotates and crops the face using its 5 landmarks so SFace sees a level face.
+    aligned_face = recognizer.alignCrop(frame, face)
+    raw_feature = recognizer.feature(aligned_face)
+    return raw_feature.flatten().astype(np.float32)
+
+
+def cosine_score(fingerprint_a, fingerprint_b):
+    """Return the cosine similarity between two fingerprints (higher means more alike)."""
+    norm_a = float(np.linalg.norm(fingerprint_a))
+    norm_b = float(np.linalg.norm(fingerprint_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    # Cosine similarity measures the angle between two vectors, ignoring brightness/scale.
+    return float(np.dot(fingerprint_a, fingerprint_b) / (norm_a * norm_b))
+
+
+def best_match(fingerprint, people):
+    """Find the closest (name, score) in a list of (name, stored_fingerprint) pairs."""
+    best_name = None
+    best_score = 0.0
+
+    for person_name, stored_fingerprint in people:
+        score = cosine_score(fingerprint, stored_fingerprint)
+        if score > best_score:
+            best_score = score
+            best_name = person_name
+
+    return best_name, best_score
+
+
+if __name__ == "__main__":
+    # Small standalone check so you can test faces.py on its own against test.mp4.
+    detector_file = os.path.join("models", "face_detection_yunet_2026may.onnx")
+    recognizer_file = os.path.join("models", "face_recognition_sface_2021dec.onnx")
+    detector, recognizer = load_models(detector_file, recognizer_file, 0.85)
+
+    capture = cv2.VideoCapture("test.mp4")
+    if not capture.isOpened():
+        print("Error: could not open 'test.mp4'.")
+        raise SystemExit(1)
+
+    read_ok, sample_frame = capture.read()
+    capture.release()
+    if read_ok:
+        found_faces = detect_faces(detector, sample_frame, 40)
+        print(f"Found {len(found_faces)} face(s) in the first frame of test.mp4.")
+        if found_faces:
+            sample_fingerprint = make_fingerprint(recognizer, sample_frame, found_faces[0])
+            print(f"First face fingerprint length: {len(sample_fingerprint)}")
