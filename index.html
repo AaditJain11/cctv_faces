@@ -142,7 +142,7 @@
         card.onclick = function () { loadAppearances(person.id); };
 
         const img = document.createElement("img");
-        img.src = "/image/" + person.crop_path;
+        if (person.crop_path) { img.src = "/image/" + person.crop_path; }
         img.alt = person.name;
 
         const nameDiv = document.createElement("div");

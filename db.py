@@ -3,14 +3,12 @@ import shutil
 import sqlite3
 import numpy as np
 
-
 def open_connection(db_path):
     """Open a fresh SQLite connection so each thread stays safe."""
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, exist_ok=True)
     return sqlite3.connect(db_path)
-
 
 def init_db(db_path):
     """Create the people, fingerprints, and appearances tables if missing."""
@@ -47,7 +45,6 @@ def init_db(db_path):
     conn.commit()
     conn.close()
 
-
 def get_person_by_name(db_path, person_name):
     """Return (id, name, kind, crop_path) for an existing person, or None."""
     conn = open_connection(db_path)
@@ -59,7 +56,6 @@ def get_person_by_name(db_path, person_name):
     row = cursor.fetchone()
     conn.close()
     return row
-
 
 def add_person(db_path, person_name, kind, crop_path):
     """Insert a new person row and return its new integer id."""
@@ -74,7 +70,6 @@ def add_person(db_path, person_name, kind, crop_path):
     conn.close()
     return person_id
 
-
 def update_person_crop(db_path, person_id, crop_path):
     """Save the face crop path for an existing person."""
     conn = open_connection(db_path)
@@ -85,7 +80,6 @@ def update_person_crop(db_path, person_id, crop_path):
     )
     conn.commit()
     conn.close()
-
 
 def add_fingerprint(db_path, person_id, fingerprint):
     """Store a 128-float32 face fingerprint as raw bytes in SQLite."""
@@ -99,7 +93,6 @@ def add_fingerprint(db_path, person_id, fingerprint):
     conn.commit()
     conn.close()
 
-
 def add_appearance(db_path, person_id, clip_seconds, frame_path):
     """Record one appearance of a person at clip_seconds and return its id."""
     conn = open_connection(db_path)
@@ -112,7 +105,6 @@ def add_appearance(db_path, person_id, clip_seconds, frame_path):
     conn.commit()
     conn.close()
     return appearance_id
-
 
 def load_fingerprints_by_kind(db_path, kind):
     """Return [(person_id, name, float32_vector), ...] for 'known' or 'unknown'."""
@@ -132,11 +124,9 @@ def load_fingerprints_by_kind(db_path, kind):
 
     results = []
     for person_id, person_name, vector_bytes in rows:
-        # Copy frombuffer so the NumPy array is writable and independent of SQLite bytes.
         vector = np.frombuffer(vector_bytes, dtype=np.float32).copy()
         results.append((person_id, person_name, vector))
     return results
-
 
 def next_unknown_number(db_path):
     """Return the next number to use for a brand-new Unknown person."""
@@ -146,7 +136,6 @@ def next_unknown_number(db_path):
     count = cursor.fetchone()[0]
     conn.close()
     return count + 1
-
 
 def list_people(db_path):
     """Return all saved people with their appearance counts."""
@@ -166,7 +155,6 @@ def list_people(db_path):
     conn.close()
     return rows
 
-
 def list_appearances(db_path, person_id):
     """Return all recorded appearances for one person ordered by clip time."""
     conn = open_connection(db_path)
@@ -183,7 +171,6 @@ def list_appearances(db_path, person_id):
     rows = cursor.fetchall()
     conn.close()
     return rows
-
 
 def reset_all(db_path, data_folder):
     """Delete the database and data/ pictures without touching known/."""
