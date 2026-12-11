@@ -2,15 +2,19 @@ import os
 import sys
 import threading
 import time
+
+# Force OpenCV's FFmpeg backend to use TCP for RTSP so Windows does not drop UDP packets.
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+
 import cv2
 from flask import Flask, Response, jsonify, send_file, send_from_directory
 import db
 import faces
 
-# Where to read video frames from (a file path now, an RTSP address in stage S7).
-VIDEO_SOURCE = "test.mp4"
+# Where to read video frames from (an RTSP address now, or "test.mp4" for file mode).
+VIDEO_SOURCE = "rtsp://localhost:8554/cam1"
 
-# The video clip file used for playback (same as VIDEO_SOURCE until stage S7).
+# The video clip file used by the web player for click-to-jump playback.
 CLIP_FILE = "test.mp4"
 
 # Folder holding one subfolder per enrolled person, e.g. known/Asha/1.jpg.
@@ -81,12 +85,27 @@ def ensure_data_folders():
     os.makedirs(FRAMES_FOLDER, exist_ok=True)
 
 
+def get_clip_duration(clip_file):
+    """Return the total length of clip_file in seconds (frame count divided by FPS)."""
+    capture = cv2.VideoCapture(clip_file)
+    if not capture.isOpened():
+        print(f"Error: could not open '{clip_file}' to read its length.")
+        raise SystemExit(1)
+    frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+    clip_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    capture.release()
+    return frame_count / clip_fps
+
+
 def open_video(source):
-    """Open the video source or stop with a clear message if it fails."""
+    """Open the video file or RTSP stream, or stop with a clear message if it fails."""
     capture = cv2.VideoCapture(source)
     if not capture.isOpened():
-        print(f"Error: could not open video '{source}'.")
-        print("Make sure test.mp4 is inside your project folder.")
+        print(f"Error: could not open video source '{source}'.")
+        if source.startswith("rtsp://"):
+            print("Start MediaMTX (mediamtx.exe) and the ffmpeg RTSP publisher first.")
+        else:
+            print("Make sure test.mp4 is inside your project folder.")
         raise SystemExit(1)
     return capture
 
@@ -285,9 +304,12 @@ def video_loop(source):
     unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown")
     print(f"Loaded {len(unknown_people)} saved Unknown person(s) from database.")
 
+    is_rtsp = source.startswith("rtsp://")
+    clip_duration = get_clip_duration(CLIP_FILE) if is_rtsp else 0.0
     capture = open_video(source)
     # Fall back to 30 fps if a video file or stream does not report its frame rate.
     video_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    stream_start_time = time.time()
     last_seen_seconds = {}
     frame_number = 0
     fps_frame_count = 0
@@ -297,13 +319,21 @@ def video_loop(source):
     while True:
         read_ok, frame = capture.read()
         if not read_ok:
+            if is_rtsp:
+                print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
+                break
             # Rewind file-based video so the live web stream keeps playing in a loop.
             capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
             frame_number = 0
             continue
 
         frame_number = frame_number + 1
-        clip_seconds = frame_number / video_fps
+        if is_rtsp:
+            # RTSP streams have no file position, so wrap elapsed wall time around the clip length.
+            clip_seconds = (time.time() - stream_start_time) % clip_duration
+        else:
+            clip_seconds = frame_number / video_fps
+
         handle_frame(
             frame,
             detector,
