@@ -1,7 +1,9 @@
 import os
 import sys
+import threading
 import time
 import cv2
+from flask import Flask, Response, jsonify, send_file, send_from_directory
 import db
 import faces
 
@@ -44,11 +46,20 @@ MIN_FACE_PIXELS = 40
 # Seconds a person must be gone before a new appearance is recorded.
 NEW_APPEARANCE_GAP_SECONDS = 5
 
+# Seconds before an appearance timestamp where clip playback starts.
+JUMP_BACK_SECONDS = 3
+
 # How often (in seconds) to recalculate and print the frames-per-second speed.
 FPS_REPORT_SECONDS = 1.0
 
-# Title shown at the top of the OpenCV video window.
-WINDOW_NAME = "CCTV Face Prototype"
+# Host address for Flask (localhost lets clipboard Copy work in browsers).
+WEB_HOST = "127.0.0.1"
+
+# Port number for the local web page.
+WEB_PORT = 5000
+
+# Short pause between streamed JPEG frames so /live does not spin the CPU.
+STREAM_SLEEP_SECONDS = 0.03
 
 # Box and text color for Known people in BGR order (green).
 KNOWN_COLOR = (0, 255, 0)
@@ -58,6 +69,10 @@ UNKNOWN_COLOR = (0, 0, 255)
 
 # Text color for the FPS overlay in BGR order (green).
 FPS_TEXT_COLOR = (0, 255, 0)
+
+web_app = Flask(__name__)
+frame_lock = threading.Lock()
+latest_jpeg_bytes = None
 
 
 def ensure_data_folders():
@@ -247,8 +262,18 @@ def handle_frame(
         draw_face_label(frame, face, label_text, box_color)
 
 
+def update_latest_jpeg(frame):
+    """Encode frame as JPEG bytes for the /live web stream."""
+    global latest_jpeg_bytes
+    encoded_ok, jpeg_buffer = cv2.imencode(".jpg", frame)
+    if not encoded_ok:
+        return
+    with frame_lock:
+        latest_jpeg_bytes = jpeg_buffer.tobytes()
+
+
 def video_loop(source):
-    """Load models, sync SQLite people, and play video with persistent Unknown IDs."""
+    """Run face recognition in the background and update the latest JPEG frame."""
     ensure_data_folders()
     db.init_db(DB_PATH)
     detector, recognizer = faces.load_models(
@@ -269,13 +294,13 @@ def video_loop(source):
     window_start_time = time.time()
     frames_per_second = 0.0
 
-    print(f"Playing '{source}'. Press 'q' in the video window to quit.")
-
     while True:
         read_ok, frame = capture.read()
         if not read_ok:
-            print("Reached the end of the video.")
-            break
+            # Rewind file-based video so the live web stream keeps playing in a loop.
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            frame_number = 0
+            continue
 
         frame_number = frame_number + 1
         clip_seconds = frame_number / video_fps
@@ -298,15 +323,95 @@ def video_loop(source):
             window_start_time = time.time()
 
         draw_fps(frame, frames_per_second)
-        cv2.imshow(WINDOW_NAME, frame)
+        update_latest_jpeg(frame)
 
-        # & 0xFF keeps only the last 8 bits so the key check works across operating systems.
-        key_pressed = cv2.waitKey(1) & 0xFF
-        if key_pressed == ord("q"):
+
+def generate_live_frames():
+    """Yield multipart JPEG frames continuously for the browser <img> tag."""
+    while True:
+        with frame_lock:
+            jpeg = latest_jpeg_bytes
+        if jpeg is not None:
+            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+        time.sleep(STREAM_SLEEP_SECONDS)
+
+
+@web_app.route("/")
+def home_page():
+    """Serve the single-page web interface."""
+    return send_file("index.html")
+
+
+@web_app.route("/live")
+def live_stream():
+    """Stream annotated live frames as Motion JPEG."""
+    return Response(
+        generate_live_frames(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@web_app.route("/api/people")
+def api_people():
+    """Return every saved person and their appearance count as JSON."""
+    rows = db.list_people(DB_PATH)
+    people = []
+    for person_id, name, kind, crop_path, appearances in rows:
+        people.append(
+            {
+                "id": person_id,
+                "name": name,
+                "kind": kind,
+                "crop_path": crop_path,
+                "appearances": appearances,
+            }
+        )
+    return jsonify(people)
+
+
+@web_app.route("/api/people/<int:person_id>")
+def api_person_detail(person_id):
+    """Return one person and all of their recorded appearances as JSON."""
+    person_row = None
+    for row in db.list_people(DB_PATH):
+        if row[0] == person_id:
+            person_row = row
             break
+    if person_row is None:
+        return jsonify({"error": "Person not found"}), 404
 
-    capture.release()
-    cv2.destroyAllWindows()
+    appearance_rows = db.list_appearances(DB_PATH, person_id)
+    appearances = []
+    for app_id, clip_seconds, frame_path in appearance_rows:
+        appearances.append(
+            {
+                "id": app_id,
+                "clip_seconds": clip_seconds,
+                "frame_path": frame_path,
+            }
+        )
+
+    return jsonify(
+        {
+            "id": person_row[0],
+            "name": person_row[1],
+            "kind": person_row[2],
+            "crop_path": person_row[3],
+            "appearances": appearances,
+        }
+    )
+
+
+@web_app.route("/clip")
+def serve_clip():
+    """Serve the test video file with range support so seeking works in browsers."""
+    return send_file(CLIP_FILE, conditional=True)
+
+
+@web_app.route("/image/<path:image_name>")
+def serve_image(image_name):
+    """Serve saved face crops and full frames from data/."""
+    return send_from_directory(DATA_FOLDER, image_name)
 
 
 if __name__ == "__main__":
@@ -315,4 +420,8 @@ if __name__ == "__main__":
         ensure_data_folders()
         print("Cleared data/ and reset the database. known/ was kept.")
     else:
-        video_loop(VIDEO_SOURCE)
+        db.init_db(DB_PATH)
+        ensure_data_folders()
+        threading.Thread(target=video_loop, args=(VIDEO_SOURCE,), daemon=True).start()
+        print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
+        web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)

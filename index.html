@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CCTV Face Prototype</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: #111827;
+      color: #f3f4f6;
+    }
+    h1, h2, h3 {
+      margin: 0 0 12px 0;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    .panel {
+      background: #1f2937;
+      padding: 16px;
+      border-radius: 8px;
+    }
+    #liveStream, #clipPlayer, #captureCanvas {
+      width: 100%;
+      border-radius: 6px;
+      background: #000;
+    }
+    #captureCanvas {
+      display: none;
+      margin-top: 10px;
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    button {
+      padding: 8px 12px;
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #fff;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button:hover {
+      background: #1d4ed8;
+    }
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      gap: 10px;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+    .person-card {
+      background: #111827;
+      border: 2px solid #374151;
+      border-radius: 8px;
+      padding: 8px;
+      cursor: pointer;
+      text-align: center;
+    }
+    .person-card.known {
+      border-color: #16a34a;
+    }
+    .person-card.unknown {
+      border-color: #dc2626;
+    }
+    .person-card img {
+      width: 80px;
+      height: 80px;
+      object-fit: cover;
+      border-radius: 6px;
+    }
+    .person-name {
+      font-weight: bold;
+      margin-top: 6px;
+      font-size: 14px;
+    }
+    .person-count {
+      font-size: 12px;
+      color: #9ca3af;
+    }
+    #appearancesPanel {
+      margin-top: 16px;
+    }
+    .appearance-btn {
+      margin: 4px 6px 4px 0;
+      background: #374151;
+    }
+    #statusText {
+      font-size: 13px;
+      color: #93c5fd;
+    }
+  </style>
+</head>
+<body>
+  <h1>CCTV Face Prototype</h1>
+  <div class="layout">
+    <div class="panel">
+      <h2>Live Camera</h2>
+      <img id="liveStream" src="/live" alt="Live CCTV stream">
+      <h3 style="margin-top: 16px;">Clip Playback</h3>
+      <video id="clipPlayer" controls preload="metadata" src="/clip"></video>
+      <div class="controls">
+        <button onclick="captureFrame()">Capture</button>
+        <button onclick="copyFrame()">Copy</button>
+        <button onclick="downloadFrame()">Download</button>
+        <span id="statusText">Click a person in the gallery to see appearances.</span>
+      </div>
+      <canvas id="captureCanvas"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Gallery</h2>
+      <div id="gallery" class="gallery-grid"></div>
+      <div id="appearancesPanel"></div>
+    </div>
+  </div>
+
+  <script>
+    const JUMP_BACK_SECONDS = 3;
+    let selectedPersonId = null;
+
+    async function refreshGallery() {
+      const response = await fetch("/api/people");
+      const people = await response.json();
+      const gallery = document.getElementById("gallery");
+      gallery.innerHTML = "";
+
+      for (const person of people) {
+        const card = document.createElement("div");
+        card.className = "person-card " + person.kind;
+        card.onclick = function () { loadAppearances(person.id); };
+
+        const img = document.createElement("img");
+        img.src = "/image/" + person.crop_path;
+        img.alt = person.name;
+
+        const nameDiv = document.createElement("div");
+        nameDiv.className = "person-name";
+        nameDiv.textContent = person.name;
+
+        const countDiv = document.createElement("div");
+        countDiv.className = "person-count";
+        countDiv.textContent = person.appearances + " appearance(s)";
+
+        card.appendChild(img);
+        card.appendChild(nameDiv);
+        card.appendChild(countDiv);
+        gallery.appendChild(card);
+      }
+    }
+
+    async function loadAppearances(personId) {
+      selectedPersonId = personId;
+      const response = await fetch("/api/people/" + personId);
+      const data = await response.json();
+      const panel = document.getElementById("appearancesPanel");
+      panel.innerHTML = "<h3>" + data.name + " appearances</h3>";
+
+      for (const item of data.appearances) {
+        const btn = document.createElement("button");
+        btn.className = "appearance-btn";
+        btn.textContent = item.clip_seconds.toFixed(1) + "s";
+        btn.onclick = function () { jumpTo(item.clip_seconds); };
+        panel.appendChild(btn);
+      }
+    }
+
+    function jumpTo(clipSeconds) {
+      const player = document.getElementById("clipPlayer");
+      const targetTime = Math.max(0, clipSeconds - JUMP_BACK_SECONDS);
+      document.getElementById("statusText").textContent =
+        "Jumped to " + targetTime.toFixed(1) + "s (3s before " + clipSeconds.toFixed(1) + "s).";
+
+      if (player.readyState >= 1) {
+        player.currentTime = targetTime;
+        player.play();
+      } else {
+        player.onloadedmetadata = function () {
+          player.currentTime = targetTime;
+          player.play();
+        };
+      }
+    }
+
+    function captureFrame() {
+      const player = document.getElementById("clipPlayer");
+      const canvas = document.getElementById("captureCanvas");
+      if (!player.videoWidth) {
+        document.getElementById("statusText").textContent = "Play or pause the clip first.";
+        return false;
+      }
+      canvas.width = player.videoWidth;
+      canvas.height = player.videoHeight;
+      canvas.getContext("2d").drawImage(player, 0, 0);
+      canvas.style.display = "block";
+      document.getElementById("statusText").textContent = "Captured current frame.";
+      return true;
+    }
+
+    async function copyFrame() {
+      if (!captureFrame()) return;
+      const canvas = document.getElementById("captureCanvas");
+      canvas.toBlob(async function (blob) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        document.getElementById("statusText").textContent = "Copied frame to clipboard.";
+      }, "image/png");
+    }
+
+    function downloadFrame() {
+      if (!captureFrame()) return;
+      const canvas = document.getElementById("captureCanvas");
+      const link = document.createElement("a");
+      link.download = "capture.png";
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+      document.getElementById("statusText").textContent = "Downloaded capture.png.";
+    }
+
+    refreshGallery();
+    setInterval(refreshGallery, 2000);
+  </script>
+</body>
+</html>
