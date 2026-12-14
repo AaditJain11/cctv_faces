@@ -37,11 +37,45 @@ def detect_faces(detector, frame, min_face_pixels):
 
     return kept_faces
 
+def is_good_face(face, min_score=0.9, min_pixels=60, max_nose_offset=0.25):
+    """Return True only when a face is sharp, large enough, and roughly frontal."""
+    # YuNet stores confidence at index 14 and width/height at indices 2 and 3.
+    if float(face[14]) < min_score:
+        return False
+    if float(face[2]) < min_pixels or float(face[3]) < min_pixels:
+        return False
+
+    # YuNet landmarks: right eye (4,5), left eye (6,7), nose tip (8,9).
+    right_eye_x = float(face[4])
+    left_eye_x = float(face[6])
+    nose_x = float(face[8])
+    eye_distance = abs(left_eye_x - right_eye_x)
+    if eye_distance <= 0.0:
+        return False
+
+    eye_midpoint_x = (right_eye_x + left_eye_x) / 2.0
+    return abs(nose_x - eye_midpoint_x) <= max_nose_offset * eye_distance
+
 def make_fingerprint(recognizer, frame, face):
     """Align a detected face and turn it into a 128-number float32 fingerprint."""
     aligned_face = recognizer.alignCrop(frame, face)
     raw_feature = recognizer.feature(aligned_face)
     return raw_feature.flatten().astype(np.float32)
+
+def average_fingerprints(fingerprints):
+    """Normalise each fingerprint, average them, and normalise the result."""
+    normalized = []
+    for vector in fingerprints:
+        norm = float(np.linalg.norm(vector))
+        if norm > 0.0:
+            normalized.append(vector / norm)
+    if not normalized:
+        return None
+    mean_vector = np.mean(normalized, axis=0).astype(np.float32)
+    mean_norm = float(np.linalg.norm(mean_vector))
+    if mean_norm > 0.0:
+        mean_vector = mean_vector / mean_norm
+    return mean_vector
 
 def cosine_score(fingerprint_a, fingerprint_b):
     """Return the cosine similarity between two fingerprints (higher means more alike)."""

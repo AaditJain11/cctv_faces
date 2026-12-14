@@ -96,6 +96,7 @@ Because RTSP mode calculates clip time from when `app.py` starts reading the str
 
 ### Useful options
 * **Reset the database and `data/`** (keeps `known/`): `python app.py --reset`
+* **Measure duplicate-identity metrics on ChokePoint ground truth:** `python app.py --measure`
 * **Switch back to file mode:** Change `VIDEO_SOURCE` at the top of `app.py` to `"test.mp4"` and run `python app.py`.
 
 ## 8. Speed-ups & FPS table
@@ -107,3 +108,16 @@ Because RTSP mode calculates clip time from when `app.py` starts reading the str
 | 2 | Detect only every 3rd frame (`ANALYSE_EVERY_N_FRAMES = 3`) | 2 of 3 frames reuse boxes | Included below |
 | 3 | Read frames in a separate thread (`read_frames_loop`) | RTSP buffer never lags behind | Included below |
 | 4 | Reuse nearby face labels (`REUSE_LABEL_MAX_PIXELS = 25`) | Skips SFace on steady faces | **~15–18 FPS active / ~30 FPS idle** (0 RTSP drops) |
+
+## 9. Duplicate-identity measurement (Before vs. After S10b)
+
+Measured with `python app.py --measure` on ChokePoint `P2E_S3_C1` (`1,388` single-person ground-truth faces across `P2E_S3_C1.1` and `P2E_S3_C1.2`):
+
+| Metric | Before (S10a) | After S10b (`720/1388` decided) |
+| --- | --- | --- |
+| Known recall (S4 baseline: `904/950` = `95.2%`) | `95.2%` | `52.3%` (`379/725`, stranger FP `0/663`) |
+| SAME real person — count / min / p10 / median / p90 / max | `33393` / `0.0030` / `0.5003` / `0.6454` / `0.8279` / `1.0000` | `9200` / `0.0030` / `0.5383` / `0.7442` / `0.8848` / `1.0000` |
+| DIFFERENT real people — count / min / p10 / median / p90 / max | `929185` / `-0.4115` / `-0.0647` / `0.0612` / `0.1908` / `0.8067` | `249640` / `-0.3586` / `-0.0591` / `0.0641` / `0.1873` / `0.8067` |
+| Real people / Identities (cards) / Avg cards per real person | `29` / `33` / `1.24` | `29` / `28` / `1.03` |
+| Wrong merges (identities with >1 real person) | `3` | `2` |
+| Known DB check (expected 15, 0 duplicate names) | `PASS` (`15` / `15`) | `FAIL` right after `--reset` (run `python app.py` once to sync `known/`) |
