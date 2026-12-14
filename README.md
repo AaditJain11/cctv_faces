@@ -109,15 +109,24 @@ Because RTSP mode calculates clip time from when `app.py` starts reading the str
 | 3 | Read frames in a separate thread (`read_frames_loop`) | RTSP buffer never lags behind | Included below |
 | 4 | Reuse nearby face labels (`REUSE_LABEL_MAX_PIXELS = 25`) | Skips SFace on steady faces | **~15–18 FPS active / ~30 FPS idle** (0 RTSP drops) |
 
-## 9. Duplicate-identity measurement (Before vs. After S10b)
+## 9. Duplicate-identity measurement (Before vs. S10b vs. S10c)
 
 Measured with `python app.py --measure` on ChokePoint `P2E_S3_C1` (`1,388` single-person ground-truth faces across `P2E_S3_C1.1` and `P2E_S3_C1.2`):
 
-| Metric | Before (S10a) | After S10b (`720/1388` decided) |
+| Metric | Before (S10a) | After S10b (`720/1388` decided) | After S10c (`720/1388` decided) |
+| --- | --- | --- | --- |
+| Known recall (S4 baseline: `904/950` = `95.2%`) | `95.2%` | `52.3%` (`379/725`, stranger FP `0/663`) | `52.3%` (`379/725`, stranger FP `0/663`) |
+| SAME real person — count / min / p10 / median / p90 / max | `33393` / `0.0030` / `0.5003` / `0.6454` / `0.8279` / `1.0000` | `9200` / `0.0030` / `0.5383` / `0.7442` / `0.8848` / `1.0000` | `9200` / `0.0030` / `0.5383` / `0.7442` / `0.8848` / `1.0000` |
+| DIFFERENT real people — count / min / p10 / median / p90 / max | `929185` / `-0.4115` / `-0.0647` / `0.0612` / `0.1908` / `0.8067` | `249640` / `-0.3586` / `-0.0591` / `0.0641` / `0.1873` / `0.8067` | `249640` / `-0.3586` / `-0.0591` / `0.0641` / `0.1873` / `0.8067` |
+| Real people / Identities (cards) / Avg cards per real person | `29` / `33` / `1.24` | `29` / `28` / `1.03` | `29` / `29` / `1.03` |
+| Wrong merges (identities with >1 real person) | `3` | `2` | `1` |
+| Known DB check (expected 15, 0 duplicate names) | `PASS` (`15` / `15`) | `FAIL` right after `--reset` | `FAIL` right after `--reset` |
+
+## 10. Stage S11: Clothes colour cue (`USE_CLOTHES = False` vs. `True`)
+
+| Metric | `USE_CLOTHES = False` | `USE_CLOTHES = True` |
 | --- | --- | --- |
-| Known recall (S4 baseline: `904/950` = `95.2%`) | `95.2%` | `52.3%` (`379/725`, stranger FP `0/663`) |
-| SAME real person — count / min / p10 / median / p90 / max | `33393` / `0.0030` / `0.5003` / `0.6454` / `0.8279` / `1.0000` | `9200` / `0.0030` / `0.5383` / `0.7442` / `0.8848` / `1.0000` |
-| DIFFERENT real people — count / min / p10 / median / p90 / max | `929185` / `-0.4115` / `-0.0647` / `0.0612` / `0.1908` / `0.8067` | `249640` / `-0.3586` / `-0.0591` / `0.0641` / `0.1873` / `0.8067` |
-| Real people / Identities (cards) / Avg cards per real person | `29` / `33` / `1.24` | `29` / `28` / `1.03` |
-| Wrong merges (identities with >1 real person) | `3` | `2` |
-| Known DB check (expected 15, 0 duplicate names) | `PASS` (`15` / `15`) | `FAIL` right after `--reset` (run `python app.py` once to sync `known/`) |
+| Cards per real person (`Real people / Identities / Avg`) | `29` / `29` / `1.03` | `29` / `29` / `1.03` |
+| Wrong merges (identities with >1 real person) | `1` | `1` |
+| Known recall | `52.3%` (`379/725`) | `52.3%` (`379/725`) |
+| Strangers wrongly called Known | `0/663` | `0/663` |

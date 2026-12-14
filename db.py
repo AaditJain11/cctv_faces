@@ -24,10 +24,20 @@ def init_db(db_path):
         )
         """
     )
+    # Enforce one row per Known folder name so restarts can never create duplicates.
+    cursor.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_people_known_name
+        ON people(name)
+        WHERE kind = 'known'
+        """
+    )
+    # Store source ('face' or 'clothes') because face and clothes vectors have different lengths.
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS fingerprints (
             person_id INTEGER,
+            source TEXT DEFAULT 'face',
             vector BLOB
         )
         """
@@ -81,14 +91,14 @@ def update_person_crop(db_path, person_id, crop_path):
     conn.commit()
     conn.close()
 
-def add_fingerprint(db_path, person_id, fingerprint):
-    """Store a 128-float32 face fingerprint as raw bytes in SQLite."""
+def add_fingerprint(db_path, person_id, fingerprint, source="face"):
+    """Store a float32 face or clothes fingerprint as raw bytes in SQLite."""
     vector_bytes = fingerprint.astype(np.float32).tobytes()
     conn = open_connection(db_path)
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO fingerprints (person_id, vector) VALUES (?, ?)",
-        (person_id, vector_bytes),
+        "INSERT INTO fingerprints (person_id, source, vector) VALUES (?, ?, ?)",
+        (person_id, source, vector_bytes),
     )
     conn.commit()
     conn.close()
@@ -106,8 +116,8 @@ def add_appearance(db_path, person_id, clip_seconds, frame_path):
     conn.close()
     return appearance_id
 
-def load_fingerprints_by_kind(db_path, kind):
-    """Return [(person_id, name, float32_vector), ...] for 'known' or 'unknown'."""
+def load_fingerprints_by_kind(db_path, kind, source="face"):
+    """Return [(person_id, name, float32_vector), ...] for kind and vector source."""
     conn = open_connection(db_path)
     cursor = conn.cursor()
     cursor.execute(
@@ -115,9 +125,9 @@ def load_fingerprints_by_kind(db_path, kind):
         SELECT people.id, people.name, fingerprints.vector
         FROM people
         JOIN fingerprints ON people.id = fingerprints.person_id
-        WHERE people.kind = ?
+        WHERE people.kind = ? AND fingerprints.source = ?
         """,
-        (kind,),
+        (kind, source),
     )
     rows = cursor.fetchall()
     conn.close()

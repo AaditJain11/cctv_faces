@@ -33,11 +33,34 @@ RECOGNIZER_MODEL_PATH = os.path.join("models", "face_recognition_sface_2021dec.o
 
 MATCH_THRESHOLD = 0.45
 
-UNKNOWN_MATCH_THRESHOLD = 0.34
+# Best Known person must also beat the second-best different person by this margin.
+MATCH_MARGIN = 0.05
 
-MAX_UNKNOWN_FINGERPRINTS = 8
+# Set near S10a same-person p10 (0.5003) and below Known 0.45, while well above different-person p90 (0.1908);
+# the single different-person max (0.8067) out of 929,185 pairs is an outlier that would block ~90% of same-person matches.
+UNKNOWN_MATCH_THRESHOLD = 0.42
 
-UNKNOWN_NEW_ANGLE_MAX_SCORE = 0.85
+# Each Unknown stores up to 5 varied looks (below 0.80 similarity) to merge across angles.
+MAX_UNKNOWN_FINGERPRINTS = 5
+
+NEW_LOOK_BELOW = 0.80
+
+# Clothes cue constants: clothes never name Known people and only help join recent Unknowns.
+USE_CLOTHES = True
+
+DRAW_TORSO_BOX = True
+
+TORSO_COLOR = (255, 0, 0)
+
+MIN_TORSO_PIXELS = 20
+
+MAX_CLOTHES_FINGERPRINTS = 5
+
+UNKNOWN_WEAK_THRESHOLD = 0.30
+
+CLOTHES_THRESHOLD = 0.90
+
+CLOTHES_MEMORY_SECONDS = 120
 
 # Quality gate constants so blurry, tiny, or sideways faces never create or match identities.
 GOOD_DETECT_SCORE = 0.9
@@ -154,7 +177,7 @@ def save_full_frame(frame, person_id, clip_seconds):
     return f"frames/{filename}"
 
 def sync_known_people_to_db(known_folder, detector, recognizer):
-    """Store new known/ people into SQLite once and return all known fingerprints."""
+    """Store new known/ people into SQLite once and return all known face fingerprints."""
     if not os.path.isdir(known_folder):
         print(f"Error: '{known_folder}/' folder not found.")
         raise SystemExit(1)
@@ -185,9 +208,9 @@ def sync_known_people_to_db(known_folder, detector, recognizer):
             crop_path = save_face_crop(first_image, first_face, person_id)
             db.update_person_crop(DB_PATH, person_id, crop_path)
             for _, _, fingerprint in saved_samples:
-                db.add_fingerprint(DB_PATH, person_id, fingerprint)
+                db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
 
-    known_people = db.load_fingerprints_by_kind(DB_PATH, "known")
+    known_people = db.load_fingerprints_by_kind(DB_PATH, "known", source="face")
     if not known_people:
         print(f"Error: '{known_folder}/' is empty or has no readable face photos.")
         print("Add folders like known/Asha/1.jpg with clear face photos first.")
@@ -211,6 +234,40 @@ def best_person_match(fingerprint, people_with_ids):
 
     return best_id, best_name, best_score
 
+def best_score_for_person(fingerprint, person_id, people_with_ids):
+    """Return the highest cosine score for one specific person_id."""
+    best_score = 0.0
+    for existing_id, _, stored_fingerprint in people_with_ids:
+        if existing_id == person_id:
+            score = faces.cosine_score(fingerprint, stored_fingerprint)
+            if score > best_score:
+                best_score = score
+    return best_score
+
+def best_known_match(fingerprint, known_people):
+    """Return (best_id, best_name, best_score, second_best_score) across distinct Known people."""
+    scores_by_person = {}
+    names_by_person = {}
+    for person_id, person_name, stored_fingerprint in known_people:
+        score = faces.cosine_score(fingerprint, stored_fingerprint)
+        names_by_person[person_id] = person_name
+        if person_id not in scores_by_person or score > scores_by_person[person_id]:
+            scores_by_person[person_id] = score
+
+    best_id = None
+    best_score = 0.0
+    second_best_score = 0.0
+    for person_id, person_score in scores_by_person.items():
+        if person_score > best_score:
+            second_best_score = best_score
+            best_score = person_score
+            best_id = person_id
+        elif person_score > second_best_score:
+            second_best_score = person_score
+
+    best_name = names_by_person.get(best_id)
+    return best_id, best_name, best_score, second_best_score
+
 def count_person_fingerprints(person_id, people_with_ids):
     """Return how many stored fingerprints currently belong to person_id."""
     count = 0
@@ -220,20 +277,63 @@ def count_person_fingerprints(person_id, people_with_ids):
     return count
 
 def maybe_add_unknown_fingerprint(person_id, person_name, fingerprint, score, unknown_people):
-    """Save an extra angle/distance fingerprint for an Unknown person up to the limit."""
-    if score < UNKNOWN_NEW_ANGLE_MAX_SCORE and count_person_fingerprints(person_id, unknown_people) < MAX_UNKNOWN_FINGERPRINTS:
-        db.add_fingerprint(DB_PATH, person_id, fingerprint)
+    """Save a new-look face fingerprint (below NEW_LOOK_BELOW) for an Unknown up to the limit."""
+    if score < NEW_LOOK_BELOW and count_person_fingerprints(person_id, unknown_people) < MAX_UNKNOWN_FINGERPRINTS:
+        db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
         unknown_people.append((person_id, person_name, fingerprint))
 
-def record_new_unknown(frame, face, fingerprint, unknown_people):
+def maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes):
+    """Save a clothes fingerprint for an Unknown person up to MAX_CLOTHES_FINGERPRINTS."""
+    if clothes_vector is None:
+        return
+    if count_person_fingerprints(person_id, unknown_clothes) < MAX_CLOTHES_FINGERPRINTS:
+        db.add_fingerprint(DB_PATH, person_id, clothes_vector, source="clothes")
+        unknown_clothes.append((person_id, person_name, clothes_vector))
+
+def match_unknown_by_clothes(
+    averaged_face,
+    averaged_clothes,
+    unknown_people,
+    unknown_clothes,
+    unknown_last_seen,
+    clip_seconds,
+):
+    """Join a recently seen Unknown using weak face similarity plus strong clothes match."""
+    if averaged_clothes is None:
+        return None, None, 0.0
+
+    best_id = None
+    best_name = None
+    best_clothes_score = 0.0
+    seen_ids = {}
+    for person_id, person_name, _ in unknown_clothes:
+        seen_ids[person_id] = person_name
+
+    for person_id, person_name in seen_ids.items():
+        last_time = unknown_last_seen.get(person_id)
+        if last_time is None or abs(clip_seconds - last_time) > CLOTHES_MEMORY_SECONDS:
+            continue
+        face_score = best_score_for_person(averaged_face, person_id, unknown_people)
+        if face_score < UNKNOWN_WEAK_THRESHOLD:
+            continue
+        clothes_score = best_score_for_person(averaged_clothes, person_id, unknown_clothes)
+        if clothes_score >= CLOTHES_THRESHOLD and clothes_score > best_clothes_score:
+            best_clothes_score = clothes_score
+            best_id = person_id
+            best_name = person_name
+
+    return best_id, best_name, best_clothes_score
+
+def record_new_unknown(frame, face, fingerprint, clothes_vector, unknown_people, unknown_clothes):
     """Save a never-before-seen Unknown person to SQLite and return (id, name)."""
     unknown_number = db.next_unknown_number(DB_PATH)
     person_name = f"Unknown {unknown_number}"
     person_id = db.add_person(DB_PATH, person_name, "unknown", "")
     crop_path = save_face_crop(frame, face, person_id)
     db.update_person_crop(DB_PATH, person_id, crop_path)
-    db.add_fingerprint(DB_PATH, person_id, fingerprint)
+    db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
     unknown_people.append((person_id, person_name, fingerprint))
+    maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes)
     print(f"New person saved: {person_name}")
     return person_id, person_name
 
@@ -278,6 +378,14 @@ def draw_face_label(frame, face, label_text, box_color):
         2,
     )
 
+def draw_torso_debug_box(frame, face):
+    """Draw the estimated torso box in blue when DRAW_TORSO_BOX is enabled."""
+    box = faces.torso_box(frame, face, MIN_TORSO_PIXELS)
+    if box is None:
+        return
+    left, top, right, bottom = box
+    cv2.rectangle(frame, (left, top), (right, bottom), TORSO_COLOR, 2)
+
 def box_iou(box_a, box_b):
     """Return intersection-over-union between two [x, y, width, height] boxes."""
     ax1, ay1, aw, ah = box_a
@@ -320,6 +428,7 @@ def match_or_create_track(face, tracks, matched_indices):
         "box": face_box,
         "missed_frames": 0,
         "fingerprints": [],
+        "clothes_fingerprints": [],
         "person_id": None,
         "person_name": None,
         "is_known": False,
@@ -339,43 +448,107 @@ def prune_missed_tracks(tracks, matched_indices):
             kept_tracks.append(track)
     tracks[:] = kept_tracks
 
-def decide_track_identity(frame, face, averaged_fingerprint, known_people, unknown_people):
-    """Decide Known, existing Unknown, or new Unknown once from the averaged fingerprint."""
-    person_id, person_name, score = best_person_match(averaged_fingerprint, known_people)
-    if person_id is not None and score >= MATCH_THRESHOLD:
+def decide_track_identity(
+    frame,
+    face,
+    averaged_face,
+    averaged_clothes,
+    known_people,
+    unknown_people,
+    unknown_clothes,
+    unknown_last_seen,
+    clip_seconds,
+    use_clothes,
+):
+    """Decide Known (face only), existing Unknown (face or clothes), or new Unknown once."""
+    person_id, person_name, score, second_score = best_known_match(averaged_face, known_people)
+    if person_id is not None and score >= MATCH_THRESHOLD and (score - second_score) >= MATCH_MARGIN:
         return person_id, person_name, score, True
 
-    person_id, person_name, score = best_person_match(averaged_fingerprint, unknown_people)
+    person_id, person_name, score = best_person_match(averaged_face, unknown_people)
     if person_id is not None and score >= UNKNOWN_MATCH_THRESHOLD:
-        maybe_add_unknown_fingerprint(person_id, person_name, averaged_fingerprint, score, unknown_people)
-    else:
-        person_id, person_name = record_new_unknown(frame, face, averaged_fingerprint, unknown_people)
+        maybe_add_unknown_fingerprint(person_id, person_name, averaged_face, score, unknown_people)
+        if use_clothes:
+            maybe_add_clothes_fingerprint(person_id, person_name, averaged_clothes, unknown_clothes)
+        return person_id, person_name, score, False
 
+    if use_clothes:
+        clothes_id, clothes_name, _ = match_unknown_by_clothes(
+            averaged_face,
+            averaged_clothes,
+            unknown_people,
+            unknown_clothes,
+            unknown_last_seen,
+            clip_seconds,
+        )
+        if clothes_id is not None:
+            face_score = best_score_for_person(averaged_face, clothes_id, unknown_people)
+            maybe_add_unknown_fingerprint(clothes_id, clothes_name, averaged_face, face_score, unknown_people)
+            maybe_add_clothes_fingerprint(clothes_id, clothes_name, averaged_clothes, unknown_clothes)
+            return clothes_id, clothes_name, face_score, False
+
+    person_id, person_name = record_new_unknown(
+        frame,
+        face,
+        averaged_face,
+        averaged_clothes if use_clothes else None,
+        unknown_people,
+        unknown_clothes,
+    )
     return person_id, person_name, score, False
 
-def process_tracked_face(frame, face, track, recognizer, known_people, unknown_people):
-    """Collect good-face votes until decided, then keep the track identity for life."""
+def process_tracked_face(
+    frame,
+    face,
+    track,
+    recognizer,
+    known_people,
+    unknown_people,
+    unknown_clothes,
+    unknown_last_seen,
+    clip_seconds,
+    use_clothes,
+):
+    """Collect good-face and clothes votes until decided, then keep the track identity."""
     if not faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO):
         return None, "...", GREY_COLOR
 
     if track["person_id"] is None:
         fingerprint = faces.make_fingerprint(recognizer, frame, face)
         track["fingerprints"].append(fingerprint)
+        if use_clothes and len(track["clothes_fingerprints"]) < MAX_CLOTHES_FINGERPRINTS:
+            clothes_vector = faces.clothes_fingerprint(frame, face, MIN_TORSO_PIXELS)
+            if clothes_vector is not None:
+                track["clothes_fingerprints"].append(clothes_vector)
+
         if len(track["fingerprints"]) < VOTES_NEEDED:
             return None, "Analysing", GREY_COLOR
 
-        averaged = faces.average_fingerprints(track["fingerprints"])
+        averaged_face = faces.average_fingerprints(track["fingerprints"])
+        averaged_clothes = (
+            faces.average_fingerprints(track["clothes_fingerprints"])
+            if use_clothes and track["clothes_fingerprints"]
+            else None
+        )
         person_id, person_name, score, is_known = decide_track_identity(
             frame,
             face,
-            averaged,
+            averaged_face,
+            averaged_clothes,
             known_people,
             unknown_people,
+            unknown_clothes,
+            unknown_last_seen,
+            clip_seconds,
+            use_clothes,
         )
         track["person_id"] = person_id
         track["person_name"] = person_name
         track["is_known"] = is_known
         track["score"] = score
+
+    if not track["is_known"]:
+        unknown_last_seen[track["person_id"]] = clip_seconds
 
     if track["is_known"]:
         return track["person_id"], f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR
@@ -387,6 +560,8 @@ def handle_frame(
     recognizer,
     known_people,
     unknown_people,
+    unknown_clothes,
+    unknown_last_seen,
     last_seen_seconds,
     tracks,
     clip_seconds,
@@ -396,6 +571,8 @@ def handle_frame(
     matched_indices = set()
 
     for face in detected_faces:
+        if DRAW_TORSO_BOX:
+            draw_torso_debug_box(frame, face)
         track = match_or_create_track(face, tracks, matched_indices)
         decided_id, label_text, box_color = process_tracked_face(
             frame,
@@ -404,6 +581,10 @@ def handle_frame(
             recognizer,
             known_people,
             unknown_people,
+            unknown_clothes,
+            unknown_last_seen,
+            clip_seconds,
+            USE_CLOTHES,
         )
         if decided_id is not None:
             maybe_save_appearance(frame, decided_id, track["person_name"], clip_seconds, last_seen_seconds)
@@ -437,12 +618,15 @@ def load_groundtruth_single_faces(groundtruth_folder):
             single_faces[frame_stem] = people_ids[0]
     return single_faces
 
-def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, recognizer, known_people):
-    """Run S10b tracked matching over ChokePoint frames and collect evaluation records."""
+def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, recognizer, known_people, use_clothes):
+    """Run S11 tracked matching over ChokePoint frames and collect evaluation records."""
     unknown_people = []
+    unknown_clothes = []
+    unknown_last_seen = {}
     tracks = []
     decided_samples = []
     all_gt_outcomes = []
+    frame_index = 0
 
     for folder in sequence_folders:
         if not os.path.isdir(folder):
@@ -452,6 +636,7 @@ def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, re
         for filename in sorted(os.listdir(folder)):
             if not filename.lower().endswith((".jpg", ".jpeg", ".png")):
                 continue
+            frame_index = frame_index + 1
             frame_stem = os.path.splitext(filename)[0]
             real_id = groundtruth_by_frame.get(frame_stem)
             if real_id is None:
@@ -468,6 +653,7 @@ def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, re
             face = detected_faces[0]
             matched_indices = set()
             track = match_or_create_track(face, tracks, matched_indices)
+            clip_seconds = frame_index / MEASURE_FPS
             decided_id, _, _ = process_tracked_face(
                 frame,
                 face,
@@ -475,6 +661,10 @@ def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, re
                 recognizer,
                 known_people,
                 unknown_people,
+                unknown_clothes,
+                unknown_last_seen,
+                clip_seconds,
+                use_clothes,
             )
             prune_missed_tracks(tracks, matched_indices)
 
@@ -585,17 +775,10 @@ def check_known_people_db(db_path):
         f"{len(unique_names)} unique name(s) (expected {EXPECTED_KNOWN_COUNT})."
     )
 
-def run_measure():
-    """Run Stage S10 duplicate-identity and Known recall measurements."""
+def measure_one_mode(detector, recognizer, groundtruth_by_frame, use_clothes):
+    """Run --measure in a clean temporary DB for USE_CLOTHES False or True."""
     global DB_PATH, FACES_FOLDER, FRAMES_FOLDER
-    check_known_people_db(DB_PATH)
-
-    detector, recognizer = faces.load_models(
-        DETECTOR_MODEL_PATH,
-        RECOGNIZER_MODEL_PATH,
-        DETECT_SCORE,
-    )
-    groundtruth_by_frame = load_groundtruth_single_faces(GROUNDTRUTH_FOLDER)
+    print(f"\n=== Measuring with USE_CLOTHES = {use_clothes} ===")
 
     # Measure inside a temporary folder so --measure never alters data/app.db.
     temp_dir = tempfile.mkdtemp()
@@ -615,6 +798,7 @@ def run_measure():
             detector,
             recognizer,
             known_people,
+            use_clothes,
         )
     finally:
         DB_PATH = orig_db_path
@@ -629,6 +813,18 @@ def run_measure():
     summarize_known_recall(all_gt_outcomes, known_people)
     summarize_cosine_scores(decided_samples)
     summarize_identity_cards(decided_samples)
+
+def run_measure():
+    """Run Stage S11 measurements with USE_CLOTHES False and True on the same clip."""
+    check_known_people_db(DB_PATH)
+    detector, recognizer = faces.load_models(
+        DETECTOR_MODEL_PATH,
+        RECOGNIZER_MODEL_PATH,
+        DETECT_SCORE,
+    )
+    groundtruth_by_frame = load_groundtruth_single_faces(GROUNDTRUTH_FOLDER)
+    measure_one_mode(detector, recognizer, groundtruth_by_frame, False)
+    measure_one_mode(detector, recognizer, groundtruth_by_frame, True)
 
 def update_latest_jpeg(frame):
     """Encode frame as JPEG bytes for the /live web stream."""
@@ -649,8 +845,9 @@ def video_loop(source):
         DETECT_SCORE,
     )
     known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
-    unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown")
-    print(f"Loaded {len(unknown_people)} saved Unknown person(s) from database.")
+    unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="face")
+    unknown_clothes = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="clothes")
+    print(f"Loaded {len(unknown_people)} saved Unknown face fingerprint(s) from database.")
 
     is_rtsp = source.startswith("rtsp://")
     clip_duration = get_clip_duration(CLIP_FILE) if is_rtsp else 0.0
@@ -658,6 +855,7 @@ def video_loop(source):
     video_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
     stream_start_time = time.time()
     last_seen_seconds = {}
+    unknown_last_seen = {}
     tracks = []
     frame_number = 0
     fps_frame_count = 0
@@ -686,6 +884,8 @@ def video_loop(source):
             recognizer,
             known_people,
             unknown_people,
+            unknown_clothes,
+            unknown_last_seen,
             last_seen_seconds,
             tracks,
             clip_seconds,

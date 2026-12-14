@@ -56,6 +56,42 @@ def is_good_face(face, min_score=0.9, min_pixels=60, max_nose_offset=0.25):
     eye_midpoint_x = (right_eye_x + left_eye_x) / 2.0
     return abs(nose_x - eye_midpoint_x) <= max_nose_offset * eye_distance
 
+def torso_box(frame, face, min_torso_pixels=20):
+    """Return clipped (left, top, right, bottom) torso box below face, or None if too small."""
+    frame_height, frame_width = frame.shape[:2]
+    x = float(face[0])
+    y = float(face[1])
+    w = float(face[2])
+    h = float(face[3])
+
+    left = max(0, int(x - 0.5 * w))
+    right = min(frame_width, int(x + 1.5 * w))
+    top = max(0, int(y + 1.3 * h))
+    bottom = min(frame_height, int(y + 3.0 * h))
+
+    if (right - left) < min_torso_pixels or (bottom - top) < min_torso_pixels:
+        return None
+    return left, top, right, bottom
+
+def clothes_fingerprint(frame, face, min_torso_pixels=20):
+    """Return a normalised 72-bin HSV histogram of the torso below face, or None."""
+    box = torso_box(frame, face, min_torso_pixels)
+    if box is None:
+        return None
+    left, top, right, bottom = box
+    crop = frame[top:bottom, left:right]
+    if crop.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Grey, black, and white clothes have no reliable hue, so saturation and brightness bins matter.
+    hist = cv2.calcHist([hsv], [0, 1, 2], None, [8, 3, 3], [0, 180, 0, 256, 0, 256])
+    vector = hist.flatten().astype(np.float32)
+    norm = float(np.linalg.norm(vector))
+    if norm == 0.0:
+        return None
+    return vector / norm
+
 def make_fingerprint(recognizer, frame, face):
     """Align a detected face and turn it into a 128-number float32 fingerprint."""
     aligned_face = recognizer.alignCrop(frame, face)
