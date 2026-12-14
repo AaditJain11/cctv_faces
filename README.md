@@ -130,3 +130,13 @@ Measured with `python app.py --measure` on ChokePoint `P2E_S3_C1` (`1,388` singl
 | Wrong merges (identities with >1 real person) | `1` | `1` |
 | Known recall | `52.3%` (`379/725`) | `52.3%` (`379/725`) |
 | Strangers wrongly called Known | `0/663` | `0/663` |
+
+## 11. Stage S12: Validation across clips (`USE_CLOTHES = True`, frozen constants)
+
+Run `python app.py --measure test.mp4`, `python app.py --measure test2.mp4`, and `python app.py --measure test_crowd.mp4` (or change `CLIP_FILE` at the top of `app.py`):
+
+| Clip | Known recall | Strangers wrongly called Known | Cards per real person | Wrong merges |
+| --- | --- | --- | --- | --- |
+| `test.mp4` (`P2E_S3_C1`) | `52.3%` (`379/725`) | `0/663` | `1.03` (`29/29`) | `1` |
+| `test2.mp4` (`P2E_S4_C1`) | _Run `python app.py --measure test2.mp4`_ | _Run `python app.py --measure test2.mp4`_ | _Run `python app.py --measure test2.mp4`_ | _Run `python app.py --measure test2.mp4`_ |
+| `test_crowd.mp4` (`P2E_S5_C1`) | _Run `python app.py --measure test_crowd.mp4`_ | _Run `python app.py --measure test_crowd.mp4`_ | _Run `python app.py --measure test_crowd.mp4`_ | _Run `python app.py --measure test_crowd.mp4`_ |

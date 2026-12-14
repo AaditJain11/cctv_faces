@@ -48,7 +48,7 @@ NEW_LOOK_BELOW = 0.80
 # Clothes cue constants: clothes never name Known people and only help join recent Unknowns.
 USE_CLOTHES = True
 
-DRAW_TORSO_BOX = True
+DRAW_TORSO_BOX = False
 
 TORSO_COLOR = (255, 0, 0)
 
@@ -101,13 +101,30 @@ GREY_COLOR = (128, 128, 128)
 
 FPS_TEXT_COLOR = (0, 255, 0)
 
-# ChokePoint person-sorted crop folder and original frame folders used by --measure.
-GROUNDTRUTH_FOLDER = os.path.join("D:\\chokepoint", "P2E_S3_C1")
-
-SEQUENCE_FOLDERS = [
-    os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.1"),
-    os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.2"),
-]
+# Maps each CLIP_FILE choice to its ChokePoint ground-truth and sequence folders for --measure.
+CLIP_SEQUENCES = {
+    "test.mp4": (
+        os.path.join("D:\\chokepoint", "P2E_S3_C1"),
+        [
+            os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.1"),
+            os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.2"),
+        ],
+    ),
+    "test2.mp4": (
+        os.path.join("D:\\chokepoint", "P2E_S4_C1"),
+        [
+            os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.1"),
+            os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.2"),
+        ],
+    ),
+    "test_crowd.mp4": (
+        os.path.join("D:\\chokepoint", "P2E_S5_C1"),
+        [
+            os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1"),
+            os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.2"),
+        ],
+    ),
+}
 
 # ChokePoint sequences run at 30 fps, matching test.mp4 timing during --measure.
 MEASURE_FPS = 30.0
@@ -125,6 +142,9 @@ PERCENTILE_HIGH = 90
 web_app = Flask(__name__)
 frame_lock = threading.Lock()
 latest_jpeg_bytes = None
+raw_frame_lock = threading.Lock()
+latest_raw_frame = None
+stream_ended = False
 
 def ensure_data_folders():
     """Create data/faces and data/frames folders if they do not exist yet."""
@@ -775,7 +795,7 @@ def check_known_people_db(db_path):
         f"{len(unique_names)} unique name(s) (expected {EXPECTED_KNOWN_COUNT})."
     )
 
-def measure_one_mode(detector, recognizer, groundtruth_by_frame, use_clothes):
+def measure_one_mode(detector, recognizer, sequence_folders, groundtruth_by_frame, use_clothes):
     """Run --measure in a clean temporary DB for USE_CLOTHES False or True."""
     global DB_PATH, FACES_FOLDER, FRAMES_FOLDER
     print(f"\n=== Measuring with USE_CLOTHES = {use_clothes} ===")
@@ -793,7 +813,7 @@ def measure_one_mode(detector, recognizer, groundtruth_by_frame, use_clothes):
         db.init_db(DB_PATH)
         known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
         decided_samples, all_gt_outcomes = collect_measure_samples(
-            SEQUENCE_FOLDERS,
+            sequence_folders,
             groundtruth_by_frame,
             detector,
             recognizer,
@@ -814,17 +834,23 @@ def measure_one_mode(detector, recognizer, groundtruth_by_frame, use_clothes):
     summarize_cosine_scores(decided_samples)
     summarize_identity_cards(decided_samples)
 
-def run_measure():
-    """Run Stage S11 measurements with USE_CLOTHES False and True on the same clip."""
+def run_measure(clip_name=None):
+    """Run --measure on the chosen CLIP_FILE (or command-line clip name) with frozen constants."""
+    target_clip = clip_name or CLIP_FILE
+    if target_clip not in CLIP_SEQUENCES:
+        print(f"Error: no ChokePoint sequence mapping for '{target_clip}' in CLIP_SEQUENCES.")
+        raise SystemExit(1)
+
+    groundtruth_folder, sequence_folders = CLIP_SEQUENCES[target_clip]
+    print(f"Clip selected: {target_clip}")
     check_known_people_db(DB_PATH)
     detector, recognizer = faces.load_models(
         DETECTOR_MODEL_PATH,
         RECOGNIZER_MODEL_PATH,
         DETECT_SCORE,
     )
-    groundtruth_by_frame = load_groundtruth_single_faces(GROUNDTRUTH_FOLDER)
-    measure_one_mode(detector, recognizer, groundtruth_by_frame, False)
-    measure_one_mode(detector, recognizer, groundtruth_by_frame, True)
+    groundtruth_by_frame = load_groundtruth_single_faces(groundtruth_folder)
+    measure_one_mode(detector, recognizer, sequence_folders, groundtruth_by_frame, USE_CLOTHES)
 
 def update_latest_jpeg(frame):
     """Encode frame as JPEG bytes for the /live web stream."""
@@ -834,6 +860,21 @@ def update_latest_jpeg(frame):
         return
     with frame_lock:
         latest_jpeg_bytes = jpeg_buffer.tobytes()
+
+def read_frames_loop(capture, is_rtsp):
+    """Continuously drain the camera/RTSP buffer so frames never pixelate or lag."""
+    global latest_raw_frame, stream_ended
+    while True:
+        read_ok, frame = capture.read()
+        if not read_ok:
+            if is_rtsp:
+                print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
+                stream_ended = True
+                break
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            continue
+        with raw_frame_lock:
+            latest_raw_frame = frame
 
 def video_loop(source):
     """Run face recognition in the background and update the latest JPEG frame."""
@@ -849,34 +890,32 @@ def video_loop(source):
     unknown_clothes = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="clothes")
     print(f"Loaded {len(unknown_people)} saved Unknown face fingerprint(s) from database.")
 
+    global latest_raw_frame, stream_ended
+    stream_ended = False
+    latest_raw_frame = None
+
     is_rtsp = source.startswith("rtsp://")
     clip_duration = get_clip_duration(CLIP_FILE) if is_rtsp else 0.0
     capture = open_video(source)
-    video_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    threading.Thread(target=read_frames_loop, args=(capture, is_rtsp), daemon=True).start()
     stream_start_time = time.time()
     last_seen_seconds = {}
     unknown_last_seen = {}
     tracks = []
-    frame_number = 0
     fps_frame_count = 0
     window_start_time = time.time()
     frames_per_second = 0.0
 
     while True:
-        read_ok, frame = capture.read()
-        if not read_ok:
-            if is_rtsp:
-                print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
-                break
-            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            frame_number = 0
+        if stream_ended:
+            break
+        with raw_frame_lock:
+            frame = None if latest_raw_frame is None else latest_raw_frame.copy()
+        if frame is None:
+            time.sleep(0.005)
             continue
 
-        frame_number = frame_number + 1
-        if is_rtsp:
-            clip_seconds = (time.time() - stream_start_time) % clip_duration
-        else:
-            clip_seconds = frame_number / video_fps
+        clip_seconds = (time.time() - stream_start_time) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start_time)
 
         handle_frame(
             frame,
@@ -989,7 +1028,9 @@ if __name__ == "__main__":
         ensure_data_folders()
         print("Cleared data/ and reset the database. known/ was kept.")
     elif "--measure" in sys.argv:
-        run_measure()
+        measure_index = sys.argv.index("--measure")
+        clip_arg = sys.argv[measure_index + 1] if len(sys.argv) > measure_index + 1 else None
+        run_measure(clip_arg)
     else:
         db.init_db(DB_PATH)
         ensure_data_folders()
