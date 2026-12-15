@@ -128,7 +128,6 @@
 
   <script>
     const JUMP_BACK_SECONDS = 3;
-    let selectedPersonId = null;
 
     async function refreshGallery() {
       const response = await fetch("/api/people");
@@ -161,7 +160,6 @@
     }
 
     async function loadAppearances(personId) {
-      selectedPersonId = personId;
       const response = await fetch("/api/people/" + personId);
       const data = await response.json();
       const panel = document.getElementById("appearancesPanel");
