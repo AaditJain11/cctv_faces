@@ -1,6 +1,7 @@
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +14,7 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 
 import cv2
 import numpy as np
-from flask import Flask, Response, jsonify, send_file, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 import db
 import faces
 
@@ -25,12 +26,35 @@ DATA_FOLDER = "data"
 DB_PATH = os.path.join(DATA_FOLDER, "app.db")
 FACES_FOLDER = os.path.join(DATA_FOLDER, "faces")
 FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
+CLOTHES_FOLDER = os.path.join(DATA_FOLDER, "clothes")
+# Folder holding uploaded video, SQLite database, and crops in --upload mode.
+UPLOAD_DATA_DIR = "data_upload"
 DEFAULT_CLIP_FPS = 30.0
 MIN_CLIP_DURATION_SECONDS = 1.0
 FPS_REPORT_SECONDS = 1.0
 # Print RTSP live-run health (FPS, lag, cards, tracks) once per this many seconds.
 STATS_EVERY_SECONDS = 60
 READ_WAIT_SECONDS = 0.005
+
+# --- Upload ---
+# Maximum allowed uploaded video file size in megabytes.
+MAX_UPLOAD_MB = 500
+# Number of bytes per megabyte for upload size validation.
+BYTES_PER_MB = 1024 * 1024
+# Allowed uploaded video file extensions.
+ALLOWED_EXTENSIONS = ("mp4", "avi", "mov", "mkv", "webm", "m4v")
+# Fixed filename for the converted upload served by /clip.
+UPLOAD_OUTPUT_NAME = "current.mp4"
+# Interval in seconds between upload analysis progress updates.
+UPLOAD_PROGRESS_SECONDS = 1.0
+# Keyframe interval in seconds when transcoding uploaded videos.
+UPLOAD_KEYFRAME_SECONDS = 1
+# Video codec and pixel format used by ffmpeg for browser playback.
+UPLOAD_VIDEO_CODEC = "libx264"
+UPLOAD_PIXEL_FORMAT = "yuv420p"
+# Valid source FPS range before falling back to DEFAULT_CLIP_FPS.
+MIN_VIDEO_FPS = 1.0
+MAX_VIDEO_FPS = 120.0
 
 # --- Faces ---
 DETECTOR_MODEL_PATH = os.path.join("models", "face_detection_yunet_2026may.onnx")
@@ -167,11 +191,25 @@ raw_frame_lock = threading.Lock()
 latest_raw_frame = None
 latest_raw_time = 0.0
 stream_ended = False
+active_mode = "live"
+status_lock = threading.Lock()
+upload_status = {"state": "idle", "progress": 0.0, "display_name": "", "duration": 0.0, "error": ""}
+
+def set_active_data_dir(data_dir):
+    """Point db and app folder globals at data_dir for live, upload, or temp runs."""
+    global DATA_FOLDER, DB_PATH, FACES_FOLDER, FRAMES_FOLDER, CLOTHES_FOLDER
+    DATA_FOLDER = data_dir
+    DB_PATH = os.path.join(DATA_FOLDER, "app.db")
+    FACES_FOLDER = os.path.join(DATA_FOLDER, "faces")
+    FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
+    CLOTHES_FOLDER = os.path.join(DATA_FOLDER, "clothes")
+    db.set_data_dir(data_dir)
 
 def ensure_data_folders():
-    """Create data/faces and data/frames folders if they do not exist yet."""
+    """Create faces, frames, and clothes folders if they do not exist yet."""
     os.makedirs(FACES_FOLDER, exist_ok=True)
     os.makedirs(FRAMES_FOLDER, exist_ok=True)
+    os.makedirs(CLOTHES_FOLDER, exist_ok=True)
 
 def get_clip_duration(clip_file):
     """Return the total length of clip_file in seconds (frame count divided by FPS)."""
@@ -206,6 +244,18 @@ def save_face_crop(frame, face, person_id):
     filename = f"face_{person_id}.jpg"
     cv2.imwrite(os.path.join(FACES_FOLDER, filename), crop)
     return f"faces/{filename}"
+
+def save_clothes_crop(frame, face, person_id):
+    """Crop the torso below face, save under clothes/, and return its relative path."""
+    box = faces.torso_box(frame, face, MIN_TORSO_PIXELS)
+    if box is None:
+        return ""
+    crop = frame[box[1]:box[3], box[0]:box[2]]
+    if crop.size == 0:
+        return ""
+    filename = f"clothes_{person_id}.jpg"
+    cv2.imwrite(os.path.join(CLOTHES_FOLDER, filename), crop)
+    return f"clothes/{filename}"
 
 def save_full_frame(frame, person_id, clip_seconds):
     """Save the full frame under data/frames/ and return its relative path."""
@@ -330,6 +380,7 @@ def record_new_unknown(frame, face, fingerprint, clothes_vector, unknown_people,
     person_name = f"Unknown {db.next_unknown_number(DB_PATH)}"
     person_id = db.add_person(DB_PATH, person_name, "unknown", "")
     db.update_person_crop(DB_PATH, person_id, save_face_crop(frame, face, person_id))
+    db.update_person_clothes_crop(DB_PATH, person_id, save_clothes_crop(frame, face, person_id))
     db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
     unknown_people.append((person_id, person_name, fingerprint))
     maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes)
@@ -645,23 +696,49 @@ def select_fp_tracks(detected_faces, face_tracks, overlapping):
         track["wait_frames"] = 0 if id(track) in allowed else track["wait_frames"] + 1
     return allowed
 
+def step_one_face(frame, face, track, clip_seconds, recognizer, state, fp_allowed, draw, save_appearances, hooks):
+    """Process one matched (face, track) pair through the shared recognition logic."""
+    pre = hooks["on_pre_face"](hooks["ctx"], face, track, fp_allowed) if hooks and "on_pre_face" in hooks else None
+    if track["hits"] < TRACK_MIN_HITS:
+        if hooks and "on_new_track" in hooks:
+            hooks["on_new_track"](hooks["ctx"], face, track, pre)
+        return None
+    if draw and DRAW_TORSO_BOX:
+        draw_torso_debug_box(frame, face)
+    t1 = time.perf_counter()
+    decided_id, label_text, box_color = process_tracked_face(frame, face, track, recognizer, state["known"], state["unknown"], state["clothes"], state["last_seen"], clip_seconds, USE_CLOTHES, id(track) not in fp_allowed)
+    fp_dt = time.perf_counter() - t1
+    if save_appearances and decided_id is not None:
+        maybe_save_appearance(frame, decided_id, track["person_name"], clip_seconds, state["appear_seen"])
+    if draw:
+        draw_face_label(frame, face, label_text, box_color)
+    if hooks and "on_face" in hooks:
+        hooks["on_face"](hooks["ctx"], frame, face, track, decided_id, fp_dt, pre)
+    return decided_id
+
+def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True, hooks=None):
+    """Run one shared detect-track-match-prune pipeline step for live, upload, and measure."""
+    t0 = time.perf_counter()
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    detect_dt = time.perf_counter() - t0
+    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, state["tracks"])
+    overlapping = find_overlapping_tracks(state["tracks"], matched_indices)
+    fp_allowed = select_fp_tracks(detected_faces, face_tracks, overlapping)
+    if hooks and "on_detect" in hooks:
+        hooks["on_detect"](hooks["ctx"], detected_faces, detect_dt, overlapping)
+    decided_ids = [step_one_face(frame, f, t, clip_seconds, recognizer, state, fp_allowed, draw, save_appearances, hooks) for f, t in zip(detected_faces, face_tracks)]
+    if hooks and "on_post_faces" in hooks:
+        hooks["on_post_faces"](hooks["ctx"], detected_faces, face_tracks, decided_ids)
+    record_seen_together(state["tracks"], matched_indices)
+    if hooks and "on_before_prune" in hooks:
+        hooks["on_before_prune"](hooks["ctx"], matched_indices)
+    prune_missed_tracks(state["tracks"], matched_indices, max_missed_for(state.get("every_n", ANALYSE_EVERY_N_FRAMES)))
+    return detected_faces, face_tracks, matched_indices
+
 def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds):
     """Detect faces, track them across frames, and record appearances once decided."""
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
-    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, tracks)
-    overlapping = find_overlapping_tracks(tracks, matched_indices)
-    fp_allowed = select_fp_tracks(detected_faces, face_tracks, overlapping)
-    for face, track in zip(detected_faces, face_tracks):
-        if track["hits"] < TRACK_MIN_HITS:
-            continue
-        if DRAW_TORSO_BOX:
-            draw_torso_debug_box(frame, face)
-        decided_id, label_text, box_color = process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, USE_CLOTHES, id(track) not in fp_allowed)
-        if decided_id is not None:
-            maybe_save_appearance(frame, decided_id, track["person_name"], clip_seconds, last_seen_seconds)
-        draw_face_label(frame, face, label_text, box_color)
-    record_seen_together(tracks, matched_indices)
-    prune_missed_tracks(tracks, matched_indices, max_missed_for(ANALYSE_EVERY_N_FRAMES))
+    state = {"known": known_people, "unknown": unknown_people, "clothes": unknown_clothes, "last_seen": unknown_last_seen, "appear_seen": last_seen_seconds, "tracks": tracks, "every_n": ANALYSE_EVERY_N_FRAMES}
+    step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=True, save_appearances=True)
 
 def load_xml_groundtruth(xml_path):
     """Parse ChokePoint XML into {frame_number: [(person_id, lx, ly, rx, ry), ...]}."""
@@ -798,24 +875,78 @@ def process_baseline_face(frame, face, track, recognizer, state, clip_seconds):
         state["last_seen"][track["person_id"]] = clip_seconds
     return track["person_id"]
 
-def process_measure_face(frame, face, track, gt_people, frame_index, recognizer, state, fp_allowed, stats):
-    """Track, recognise, and record S14a/c/d metrics for one detected face."""
+def measure_on_detect(ctx, detected_faces, detect_dt, overlapping):
+    """Record frame detection counts, visits, recall buckets, and overlap state."""
+    gt_people, frame_index, state, stats = ctx
+    stats["detect_s"] += detect_dt
+    stats["frames"] += 1
+    stats["detections"] += len(detected_faces)
+    state["overlapping"] = overlapping
+    if gt_people is not None:
+        update_visits_for_frame(gt_people, frame_index / MEASURE_FPS, state["active_visits"], stats["visits"])
+        update_recall_buckets(gt_people, detected_faces, stats["recall"])
+
+def measure_on_pre_face(ctx, face, track, fp_allowed):
+    """Record quality gate counters and pre-decision track state before matching."""
+    _, _, state, stats = ctx
     if faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO):
         stats["good_faces"] += 1
     if faces.is_usable_face(face, RELAXED_DETECT_SCORE, RELAXED_FACE_PIXELS, RELAXED_NOSE_OFFSET_RATIO):
         stats["usable_faces"] += 1
     update_track_meta(face, track, state["track_meta"])
-    was_dec, prev_s, is_new = track["person_id"] is not None, len(track["strict_votes"]), track["hits"] < (1 if state["baseline"] else TRACK_MIN_HITS)
-    decided_id = None
-    if not is_new:
-        t1 = time.perf_counter()
-        decided_id = process_baseline_face(frame, face, track, recognizer, state, frame_index / MEASURE_FPS) if state["baseline"] else process_tracked_face(frame, face, track, recognizer, state["known"], state["unknown"], state["clothes"], state["last_seen"], frame_index / MEASURE_FPS, USE_CLOTHES, id(track) not in fp_allowed)[0]
-        stats["fp_s"] += time.perf_counter() - t1
-        if decided_id is not None:
-            stats["cards"].add(track["person_name"])
-        record_detection_gt(face, gt_people, track, decided_id, frame_index / MEASURE_FPS, state, stats)
-    idx = classify_strict_reason(face, track, was_dec, is_new, state["overlapping"], fp_allowed, prev_s)
+    return (track["person_id"] is not None, len(track["strict_votes"]), fp_allowed)
+
+def measure_on_face(ctx, frame, face, track, decided_id, fp_dt, pre):
+    """Record S14a/c/d recognition outcomes and strict-reason counts for one tracked face."""
+    gt_people, frame_index, state, stats = ctx
+    was_dec, prev_s, fp_allowed = pre
+    stats["fp_s"] += fp_dt
+    if decided_id is not None:
+        stats["cards"].add(track["person_name"])
+    record_detection_gt(face, gt_people, track, decided_id, frame_index / MEASURE_FPS, state, stats)
+    idx = classify_strict_reason(face, track, was_dec, False, state["overlapping"], fp_allowed, prev_s)
     state["track_reasons"].setdefault(id(track), [0] * 8)[idx] += 1
+
+def measure_on_new_track(ctx, face, track, pre):
+    """Record strict-reason count for a track below TRACK_MIN_HITS."""
+    _, _, state, _ = ctx
+    was_dec, prev_s, fp_allowed = pre
+    idx = classify_strict_reason(face, track, was_dec, True, state["overlapping"], fp_allowed, prev_s)
+    state["track_reasons"].setdefault(id(track), [0] * 8)[idx] += 1
+
+def measure_on_post_faces(ctx, detected_faces, face_tracks, decided_ids):
+    """Record S14c single-person GT outcome across all detected faces in the frame."""
+    record_all_gt_single(ctx[0], detected_faces, face_tracks, decided_ids, ctx[3])
+
+def measure_on_before_prune(ctx, matched_indices):
+    """Record track stats right before missed tracks are pruned."""
+    _, _, state, stats = ctx
+    finalize_pruned_tracks(state["tracks"], matched_indices, state, stats, max_missed_for(state["every_n"]))
+
+def evaluate_baseline_frame(frame, gt_people, frame_index, detector, recognizer, state, stats):
+    """Run legacy Step 0 strict-only 3-vote evaluation when --baseline is active."""
+    t0 = time.perf_counter()
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    stats["detect_s"] += time.perf_counter() - t0
+    stats["frames"] += 1; stats["detections"] += len(detected_faces)
+    if gt_people is not None:
+        update_visits_for_frame(gt_people, frame_index / MEASURE_FPS, state["active_visits"], stats["visits"])
+        update_recall_buckets(gt_people, detected_faces, stats["recall"])
+    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, state["tracks"])
+    state["overlapping"] = set()
+    dec_ids = [process_baseline_measure_face(frame, f, t, gt_people, frame_index, recognizer, state, stats) for f, t in zip(detected_faces, face_tracks)]
+    record_all_gt_single(gt_people, detected_faces, face_tracks, dec_ids, stats)
+    max_missed = max_missed_for(state["every_n"])
+    finalize_pruned_tracks(state["tracks"], matched_indices, state, stats, max_missed)
+    prune_missed_tracks(state["tracks"], matched_indices, max_missed)
+
+def process_baseline_measure_face(frame, face, track, gt_people, frame_index, recognizer, state, stats):
+    """Track and record S14a/c stats for one face in --baseline mode."""
+    pre = measure_on_pre_face((gt_people, frame_index, state, stats), face, track, set())
+    t1 = time.perf_counter()
+    decided_id = process_baseline_face(frame, face, track, recognizer, state, frame_index / MEASURE_FPS)
+    fp_dt = time.perf_counter() - t1
+    measure_on_face((gt_people, frame_index, state, stats), frame, face, track, decided_id, fp_dt, pre)
     return decided_id
 
 def maybe_merge_measure(clip_seconds, state, stats):
@@ -841,24 +972,17 @@ def record_all_gt_single(gt_people, detected_faces, face_tracks, decided_ids, st
 
 def evaluate_measure_frame(frame, gt_people, frame_index, detector, recognizer, state, stats):
     """Run detection, tracking, and recognition on one frame and update S14a/c stats."""
-    t0 = time.perf_counter()
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
-    stats["detect_s"] += time.perf_counter() - t0
-    stats["frames"] += 1; stats["detections"] += len(detected_faces)
-    if gt_people is not None:
-        update_visits_for_frame(gt_people, frame_index / MEASURE_FPS, state["active_visits"], stats["visits"])
-        update_recall_buckets(gt_people, detected_faces, stats["recall"])
-    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, state["tracks"])
-    state["overlapping"] = set() if state["baseline"] else find_overlapping_tracks(state["tracks"], matched_indices)
-    fp_allowed = set() if state["baseline"] else select_fp_tracks(detected_faces, face_tracks, state["overlapping"])
-    dec_ids = [process_measure_face(frame, f, t, gt_people, frame_index, recognizer, state, fp_allowed, stats) for f, t in zip(detected_faces, face_tracks)]
-    record_all_gt_single(gt_people, detected_faces, face_tracks, dec_ids, stats)
-    if not state["baseline"]:
-        record_seen_together(state["tracks"], matched_indices)
-        maybe_merge_measure(frame_index / MEASURE_FPS, state, stats)
-    max_missed = max_missed_for(state["every_n"])
-    finalize_pruned_tracks(state["tracks"], matched_indices, state, stats, max_missed)
-    prune_missed_tracks(state["tracks"], matched_indices, max_missed)
+    if state["baseline"]:
+        evaluate_baseline_frame(frame, gt_people, frame_index, detector, recognizer, state, stats)
+        return
+    hooks = {
+        "ctx": (gt_people, frame_index, state, stats),
+        "on_detect": measure_on_detect, "on_pre_face": measure_on_pre_face,
+        "on_face": measure_on_face, "on_new_track": measure_on_new_track,
+        "on_post_faces": measure_on_post_faces, "on_before_prune": measure_on_before_prune,
+    }
+    step_frame_pipeline(frame, frame_index / MEASURE_FPS, detector, recognizer, state, draw=False, save_appearances=False, hooks=hooks)
+    maybe_merge_measure(frame_index / MEASURE_FPS, state, stats)
 
 def update_visits_for_frame(gt_people, clip_seconds, active_visits, closed_visits):
     """Start or extend one visit per GT person, closing any after a 1-second gap."""
@@ -1042,8 +1166,9 @@ def summarize_visits(stats, known_people):
 def check_known_people_db(db_path):
     """Verify the main database holds exactly 15 Known people with no duplicate names."""
     if not os.path.exists(db_path):
-        print(f"Known DB check: database not found at '{db_path}'. Run python app.py once first.")
+        print(f"Known DB check: database not found at '{db_path}'. Run python app.py --live once first.")
         return
+    db.init_db(db_path)
     known_names = [row[1] for row in db.list_people(db_path, include_empty=True) if row[2] == "known"]
     status = "PASS" if len(known_names) == EXPECTED_KNOWN_COUNT and len(set(known_names)) == EXPECTED_KNOWN_COUNT else "FAIL"
     print(f"Known DB check [{status}]: {len(known_names)} known row(s), {len(set(known_names))} unique name(s) (expected {EXPECTED_KNOWN_COUNT}).")
@@ -1059,17 +1184,17 @@ def print_measure_report(stats, known_people, every_n, baseline):
 
 def measure_one_mode(detector, recognizer, sequence_folders, every_n, baseline, confirm_n=None):
     """Run --measure in a clean temporary DB so data/app.db is never modified."""
-    global DB_PATH, FACES_FOLDER, FRAMES_FOLDER, CONFIRM_GOOD_FACES
-    orig_confirm, orig_paths, temp_dir = CONFIRM_GOOD_FACES, (DB_PATH, FACES_FOLDER, FRAMES_FOLDER), tempfile.mkdtemp()
+    global CONFIRM_GOOD_FACES
+    orig_confirm, orig_dir, temp_dir = CONFIRM_GOOD_FACES, DATA_FOLDER, tempfile.mkdtemp()
     if confirm_n is not None:
         CONFIRM_GOOD_FACES = confirm_n
     try:
-        DB_PATH, FACES_FOLDER, FRAMES_FOLDER = os.path.join(temp_dir, "measure.db"), os.path.join(temp_dir, "faces"), os.path.join(temp_dir, "frames")
+        set_active_data_dir(temp_dir)
         ensure_data_folders(); db.init_db(DB_PATH)
         known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
         stats = collect_measure_samples(sequence_folders, GROUNDTRUTH_XML_DIR, detector, recognizer, known_people, every_n, baseline)
     finally:
-        DB_PATH, FACES_FOLDER, FRAMES_FOLDER = orig_paths
+        set_active_data_dir(orig_dir)
         CONFIRM_GOOD_FACES = orig_confirm
         shutil.rmtree(temp_dir)
     print_measure_report(stats, known_people, every_n, baseline)
@@ -1134,25 +1259,24 @@ def collect_review_crop(frame, face, pid, clip_s, crops_by_id, visits_by_id, las
 
 def run_review(clip_name=None, confirm_n=None):
     """Run current pipeline on clip_name and write visual review grids to data/review/."""
-    global DB_PATH, FACES_FOLDER, FRAMES_FOLDER, CONFIRM_GOOD_FACES
+    global CONFIRM_GOOD_FACES
     target = clip_name or CLIP_FILE
     if target not in CLIP_SEQUENCES:
         raise SystemExit(f"Error: no ChokePoint sequence mapping for '{target}'.")
     detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
-    orig_c, orig_p, temp_dir = CONFIRM_GOOD_FACES, (DB_PATH, FACES_FOLDER, FRAMES_FOLDER), tempfile.mkdtemp()
+    orig_c, orig_dir, temp_dir = CONFIRM_GOOD_FACES, DATA_FOLDER, tempfile.mkdtemp()
     if confirm_n is not None:
         CONFIRM_GOOD_FACES = confirm_n
     out_dir = os.path.join(REVIEW_FOLDER, f"confirm_{confirm_n}") if confirm_n is not None else REVIEW_FOLDER
-    DB_PATH, FACES_FOLDER, FRAMES_FOLDER = os.path.join(temp_dir, "rev.db"), os.path.join(temp_dir, "f"), os.path.join(temp_dir, "fr")
     try:
-        ensure_data_folders(); db.init_db(DB_PATH)
+        set_active_data_dir(temp_dir); ensure_data_folders(); db.init_db(DB_PATH)
         run_review_loop(CLIP_SEQUENCES[target], detector, recognizer, sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer), out_dir)
     finally:
-        DB_PATH, FACES_FOLDER, FRAMES_FOLDER = orig_p; CONFIRM_GOOD_FACES = orig_c; shutil.rmtree(temp_dir)
+        set_active_data_dir(orig_dir); CONFIRM_GOOD_FACES = orig_c; shutil.rmtree(temp_dir)
 
 def run_review_loop(folders, detector, recognizer, known, out_dir=REVIEW_FOLDER):
     """Execute detection/tracking over folders and save review grids to out_dir."""
-    unknown, clothes, last_seen, tracks = [], [], {}, []
+    state = {"known": known, "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
     crops_by_id, visits_by_id, last_v, cards, strict_at_confirm, merges, last_m, f_idx = {}, {}, {}, {}, {}, [], 0.0, 0
     for folder in folders:
         for fn in sorted(os.listdir(folder)):
@@ -1161,29 +1285,32 @@ def run_review_loop(folders, detector, recognizer, known, out_dir=REVIEW_FOLDER)
             if (f_idx - 1) % ANALYSE_EVERY_N_FRAMES != 0: continue
             frame = cv2.imread(os.path.join(folder, fn))
             if frame is None: continue
-            step_review_frame(frame, f_idx / MEASURE_FPS, detector, recognizer, known, unknown, clothes, last_seen, tracks, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm)
-            last_m = run_review_merges(f_idx / MEASURE_FPS, last_m, unknown, clothes, tracks, crops_by_id, visits_by_id, cards, merges)
+            step_review_frame(frame, f_idx / MEASURE_FPS, detector, recognizer, state, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm)
+            last_m = run_review_merges(f_idx / MEASURE_FPS, last_m, state["unknown"], state["clothes"], state["tracks"], crops_by_id, visits_by_id, cards, merges)
     save_review_outputs(out_dir, cards, crops_by_id, visits_by_id, merges)
+    print_review_summary(cards, merges, strict_at_confirm, visits_by_id, out_dir)
+
+def print_review_summary(cards, merges, strict_at_confirm, visits_by_id, out_dir):
+    """Print card and merge summary lines at the end of --review."""
     unk = [(pid, n) for pid, (n, k) in cards.items() if k == "unknown"]
     print(f"Confirm={CONFIRM_GOOD_FACES}: {len(cards)} total cards ({len(unk)} Unknown), {len(merges)} merge(s) -> {out_dir}/")
     for pid, name in sorted(unk, key=lambda x: x[1]):
         print(f"   {name}: confirmed with {strict_at_confirm.get(pid, 0)} strict faces ({visits_by_id.get(pid, 1)} visits)")
 
-def step_review_frame(frame, clip_s, detector, recognizer, known, unknown, clothes, last_seen, tracks, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm):
-    """Process one analysed frame for --review and collect crops from decided tracks."""
-    det = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
-    ft, mi = match_faces_to_tracks(det, tracks)
-    fp_ok = select_fp_tracks(det, ft, find_overlapping_tracks(tracks, mi))
-    for face, tr in zip(det, ft):
-        if tr["hits"] < TRACK_MIN_HITS: continue
-        did, _, _ = process_tracked_face(frame, face, tr, recognizer, known, unknown, clothes, last_seen, clip_s, USE_CLOTHES, id(tr) not in fp_ok)
-        if did is not None:
-            if did not in cards and not tr["is_known"]:
-                strict_at_confirm[did] = len(tr["strict_votes"])
-            cards[did] = (tr["person_name"], "known" if tr["is_known"] else "unknown")
-            collect_review_crop(frame, face, did, clip_s, crops_by_id, visits_by_id, last_v)
-    record_seen_together(tracks, mi)
-    prune_missed_tracks(tracks, mi, max_missed_for(ANALYSE_EVERY_N_FRAMES))
+def review_on_face(ctx, frame, face, track, decided_id, fp_dt, pre):
+    """Collect review crops and confirmation counts for one decided track face."""
+    clip_s, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm = ctx
+    if decided_id is None:
+        return
+    if decided_id not in cards and not track["is_known"]:
+        strict_at_confirm[decided_id] = len(track["strict_votes"])
+    cards[decided_id] = (track["person_name"], "known" if track["is_known"] else "unknown")
+    collect_review_crop(frame, face, decided_id, clip_s, crops_by_id, visits_by_id, last_v)
+
+def step_review_frame(frame, clip_s, detector, recognizer, state, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm):
+    """Process one analysed frame for --review using the shared per-frame pipeline."""
+    hooks = {"ctx": (clip_s, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm), "on_face": review_on_face}
+    step_frame_pipeline(frame, clip_s, detector, recognizer, state, draw=False, save_appearances=False, hooks=hooks)
 
 def run_review_merges(clip_s, last_m, unknown, clothes, tracks, crops_by_id, visits_by_id, cards, merges):
     """Run periodic Unknown merges during --review and capture side-by-side images."""
@@ -1310,21 +1437,190 @@ def generate_live_frames():
             yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
         time.sleep(STREAM_SLEEP_SECONDS)
 
+def run_video_file_loop(capture, fps, total_frames, detector, recognizer, state, report_progress):
+    """Analyse every Nth frame of capture, run periodic merges, and report progress."""
+    frame_index, last_merge, last_report = 0, 0.0, time.time()
+    while True:
+        read_ok, frame = capture.read()
+        if not read_ok:
+            break
+        frame_index += 1
+        clip_seconds = frame_index / fps
+        if (frame_index - 1) % ANALYSE_EVERY_N_FRAMES == 0:
+            step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True)
+            last_merge = run_periodic_merge(clip_seconds, last_merge, state["unknown"], state["clothes"], state["tracks"])
+        if report_progress is not None and (time.time() - last_report) >= UPLOAD_PROGRESS_SECONDS:
+            report_progress(min(1.0, frame_index / total_frames) if total_frames > 0 else 0.0)
+            last_report = time.time()
+
+def process_video_file(path, report_progress=None):
+    """Run the full face pipeline over one recorded video file from a clean state."""
+    ensure_data_folders(); db.init_db(DB_PATH); db.clear_runtime_data(DB_PATH)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
+    state = {"known": known_people, "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
+    capture = open_video(path)
+    fps = valid_video_fps(capture)
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    try:
+        run_video_file_loop(capture, fps, total_frames, detector, recognizer, state, report_progress)
+    finally:
+        capture.release()
+    state["tracks"].clear(); state["appear_seen"].clear(); state["last_seen"].clear()
+    maybe_merge_unknowns(state["unknown"], state["clothes"], state["tracks"])
+    if report_progress is not None:
+        report_progress(1.0)
+
+def check_ffmpeg_on_path():
+    """Return True if ffmpeg is on PATH, printing a clear warning when missing."""
+    if shutil.which("ffmpeg") is not None:
+        return True
+    print("Error: ffmpeg was not found on PATH. Video uploads will return an error.")
+    return False
+
+def valid_video_fps(capture):
+    """Return a valid positive FPS from capture, falling back to DEFAULT_CLIP_FPS."""
+    fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+    return fps if MIN_VIDEO_FPS <= fps <= MAX_VIDEO_FPS else DEFAULT_CLIP_FPS
+
+def convert_upload_with_ffmpeg(original_path, output_path):
+    """Transcode original_path to CFR H.264 yuv420p MP4 with 1s keyframes and no audio."""
+    cap = cv2.VideoCapture(original_path)
+    fps = valid_video_fps(cap) if cap.isOpened() else DEFAULT_CLIP_FPS
+    cap.release()
+    gop = max(1, round(fps * UPLOAD_KEYFRAME_SECONDS))
+    cmd = [
+        "ffmpeg", "-y", "-i", original_path,
+        "-c:v", UPLOAD_VIDEO_CODEC, "-pix_fmt", UPLOAD_PIXEL_FORMAT, "-an",
+        "-fps_mode", "cfr", "-r", f"{fps:.3f}", "-g", str(gop),
+        "-movflags", "+faststart", output_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stderr)
+        raise RuntimeError("ffmpeg failed to convert the uploaded video.")
+
+def get_upload_status():
+    """Return a thread-safe copy of the current upload processing status."""
+    with status_lock:
+        return dict(upload_status)
+
+def set_upload_status(**fields):
+    """Update one or more fields of upload_status under status_lock."""
+    with status_lock:
+        upload_status.update(fields)
+
+def report_upload_progress(progress):
+    """Update upload_status progress during process_video_file."""
+    set_upload_status(progress=round(float(progress), 4))
+
+def cleanup_failed_upload(original_path, output_path):
+    """Remove temporary original file and partial output video after a failed job."""
+    if original_path and os.path.exists(original_path):
+        os.remove(original_path)
+    if get_upload_status()["state"] == "converting" and os.path.exists(output_path):
+        os.remove(output_path)
+
+def run_upload_job(original_path):
+    """Convert the uploaded video, run process_video_file, and update upload_status."""
+    output_path = os.path.join(UPLOAD_DATA_DIR, UPLOAD_OUTPUT_NAME)
+    try:
+        convert_upload_with_ffmpeg(original_path, output_path)
+        if os.path.exists(original_path):
+            os.remove(original_path)
+        set_upload_status(state="analysing", progress=0.0, duration=get_clip_duration(output_path))
+        process_video_file(output_path, report_upload_progress)
+        set_upload_status(state="done", progress=1.0)
+    except Exception as exc:
+        traceback.print_exc()
+        cleanup_failed_upload(original_path, output_path)
+        set_upload_status(state="failed", error=str(exc))
+
+def uploaded_file_size(file_obj):
+    """Return the byte size of an uploaded FileStorage stream without saving it."""
+    stream = file_obj.stream
+    pos = stream.tell()
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    stream.seek(pos)
+    return size
+
+def validate_upload_file(file_obj):
+    """Validate uploaded filename, extension, non-empty size, and MAX_UPLOAD_MB limit."""
+    display_name = os.path.basename(file_obj.filename.replace("\\", "/"))
+    ext = os.path.splitext(display_name)[1].lower().lstrip(".")
+    if not display_name or ext not in ALLOWED_EXTENSIONS:
+        return None, ({"error": f"Unsupported file extension '.{ext}'."}, 400)
+    size = uploaded_file_size(file_obj)
+    if size == 0:
+        return None, ({"error": "Uploaded file is empty."}, 400)
+    if size > MAX_UPLOAD_MB * BYTES_PER_MB:
+        return None, ({"error": f"Uploaded file exceeds {MAX_UPLOAD_MB} MB limit."}, 413)
+    return (file_obj, display_name, ext), None
+
+def validate_upload_request():
+    """Validate upload mode, ffmpeg, busy state, and multipart 'video' file."""
+    if active_mode != "upload":
+        return None, ({"error": "Upload is only available in --upload mode."}, 404)
+    if shutil.which("ffmpeg") is None:
+        return None, ({"error": "ffmpeg is not installed or not on PATH."}, 500)
+    if get_upload_status()["state"] in ("converting", "analysing"):
+        return None, ({"error": "busy"}, 409)
+    file_obj = request.files.get("video")
+    if file_obj is None or not file_obj.filename:
+        return None, ({"error": "No video file provided in field 'video'."}, 400)
+    return validate_upload_file(file_obj)
+
+def start_upload_job(file_obj, display_name, ext):
+    """Reset upload data, save original.<ext>, start worker thread, and return Flask response."""
+    with status_lock:
+        if upload_status["state"] in ("converting", "analysing"):
+            return jsonify({"error": "busy"}), 409
+        upload_status.update({"state": "converting", "progress": 0.0, "display_name": display_name, "duration": 0.0, "error": ""})
+    original_path = os.path.join(UPLOAD_DATA_DIR, f"original.{ext}")
+    try:
+        db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
+        file_obj.save(original_path)
+    except Exception as exc:
+        traceback.print_exc()
+        cleanup_failed_upload(original_path, os.path.join(UPLOAD_DATA_DIR, UPLOAD_OUTPUT_NAME))
+        set_upload_status(state="failed", error=str(exc))
+        return jsonify({"error": str(exc)}), 500
+    threading.Thread(target=run_upload_job, args=(original_path,), daemon=True).start()
+    return jsonify({"ok": True})
+
 @web_app.route("/")
 def home_page():
     """Serve the single-page web interface."""
     return send_file("index.html")
 
-@web_app.route("/live")
 def live_stream():
     """Stream annotated live frames as Motion JPEG."""
     return Response(generate_live_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
+@web_app.route("/api/mode")
+def api_mode():
+    """Return the active server mode ('live' or 'upload')."""
+    return jsonify({"mode": active_mode})
+
+@web_app.route("/api/status")
+def api_status():
+    """Return current upload processing status as JSON."""
+    return jsonify(get_upload_status())
+
+@web_app.route("/api/upload", methods=["POST"])
+def api_upload():
+    """Accept a multipart 'video' upload and process it in the background."""
+    parsed, err = validate_upload_request()
+    if err is not None:
+        return jsonify(err[0]), err[1]
+    return start_upload_job(*parsed)
+
 @web_app.route("/api/people")
 def api_people():
-    """Return every saved person and their appearance count as JSON."""
+    """Return every saved person, crop paths, and appearance count as JSON."""
     rows = db.list_people(DB_PATH)
-    return jsonify([{"id": pid, "name": name, "kind": kind, "crop_path": crop, "appearances": apps} for pid, name, kind, crop, apps in rows])
+    return jsonify([{"id": pid, "name": name, "kind": kind, "crop_path": crop, "clothes_crop_path": clothes_crop, "appearances": apps} for pid, name, kind, crop, clothes_crop, apps in rows])
 
 @web_app.route("/api/people/<int:person_id>")
 def api_person_detail(person_id):
@@ -1333,31 +1629,48 @@ def api_person_detail(person_id):
     if person_row is None:
         return jsonify({"error": "Person not found"}), 404
     apps = [{"id": aid, "clip_seconds": sec, "frame_path": fp} for aid, sec, fp in db.list_appearances(DB_PATH, person_id)]
-    return jsonify({"id": person_row[0], "name": person_row[1], "kind": person_row[2], "crop_path": person_row[3], "appearances": apps})
+    return jsonify({"id": person_row[0], "name": person_row[1], "kind": person_row[2], "crop_path": person_row[3], "clothes_crop_path": person_row[4], "appearances": apps})
 
 @web_app.route("/clip")
 def serve_clip():
-    """Serve the test video file with range support so seeking works in browsers."""
-    return send_file(CLIP_FILE, conditional=True)
+    """Serve the active video clip with range support so seeking works in browsers."""
+    clip_path = os.path.join(UPLOAD_DATA_DIR, UPLOAD_OUTPUT_NAME) if active_mode == "upload" else CLIP_FILE
+    if not os.path.isfile(clip_path):
+        return jsonify({"error": "Clip not available yet."}), 404
+    return send_file(clip_path, conditional=True)
 
 @web_app.route("/image/<path:image_name>")
 def serve_image(image_name):
-    """Serve saved face crops and full frames from data/."""
+    """Serve saved face crops, clothes crops, and full frames from the active data folder."""
     return send_from_directory(DATA_FOLDER, image_name)
+
+def start_server(mode):
+    """Initialize active data directory, mode-specific routes/threads, and start Flask."""
+    global active_mode
+    active_mode = mode
+    set_active_data_dir(UPLOAD_DATA_DIR if mode == "upload" else DATA_FOLDER)
+    db.init_db(DB_PATH)
+    ensure_data_folders()
+    if mode == "live":
+        web_app.add_url_rule("/live", "live_stream", live_stream)
+        threading.Thread(target=run_video_thread, args=(VIDEO_SOURCE,), daemon=True).start()
+    else:
+        check_ffmpeg_on_path()
+    print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
+    web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
 
 if __name__ == "__main__":
     if "--reset" in sys.argv:
-        db.reset_all(DB_PATH, DATA_FOLDER)
-        ensure_data_folders()
+        db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
         print("Cleared data/ and reset the database. known/ was kept.")
     elif "--measure" in sys.argv:
         run_measure(*parse_measure_args(sys.argv))
     elif "--review" in sys.argv:
         clip, _, _, confirm_n = parse_measure_args(sys.argv)
         run_review(clip, confirm_n)
+    elif "--live" in sys.argv:
+        start_server("live")
+    elif "--upload" in sys.argv:
+        start_server("upload")
     else:
-        db.init_db(DB_PATH)
-        ensure_data_folders()
-        threading.Thread(target=run_video_thread, args=(VIDEO_SOURCE,), daemon=True).start()
-        print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
-        web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
+        print("Usage: python app.py --live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]")

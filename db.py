@@ -3,16 +3,35 @@ import shutil
 import sqlite3
 import numpy as np
 
-def open_connection(db_path):
+_data_dir = "data"
+
+def set_data_dir(data_dir):
+    """Set the active data directory used by all database helpers."""
+    global _data_dir
+    _data_dir = data_dir
+
+def get_data_dir():
+    """Return the currently configured active data directory."""
+    return _data_dir
+
+def get_db_path(db_path=None):
+    """Return db_path if given, otherwise the SQLite path in the active data directory."""
+    return db_path or os.path.join(_data_dir, "app.db")
+
+def open_connection(db_path=None):
     """Open a fresh SQLite connection so each thread stays safe."""
-    folder = os.path.dirname(db_path)
+    resolved_path = get_db_path(db_path)
+    folder = os.path.dirname(resolved_path)
     if folder:
         os.makedirs(folder, exist_ok=True)
-    return sqlite3.connect(db_path)
+    return sqlite3.connect(resolved_path)
 
 def create_tables(cursor):
     """Create the SQLite tables and unique Known-name index if missing."""
-    cursor.execute("CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, crop_path TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, crop_path TEXT, clothes_crop_path TEXT DEFAULT '')")
+    cols = [row[1] for row in cursor.execute("PRAGMA table_info(people)").fetchall()]
+    if "clothes_crop_path" not in cols:
+        cursor.execute("ALTER TABLE people ADD COLUMN clothes_crop_path TEXT DEFAULT ''")
     # Enforce one row per Known folder name so restarts can never create duplicates.
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_people_known_name ON people(name) WHERE kind = 'known'")
     # Store source ('face' or 'clothes') because face and clothes vectors have different lengths.
@@ -20,7 +39,7 @@ def create_tables(cursor):
     cursor.execute("CREATE TABLE IF NOT EXISTS appearances (id INTEGER PRIMARY KEY, person_id INTEGER, clip_seconds REAL, frame_path TEXT)")
     cursor.execute("CREATE TABLE IF NOT EXISTS seen_together (person_a INTEGER, person_b INTEGER, PRIMARY KEY (person_a, person_b))")
 
-def init_db(db_path):
+def init_db(db_path=None):
     """Initialize the SQLite database tables if they do not exist yet."""
     conn = open_connection(db_path)
     create_tables(conn.cursor())
@@ -36,11 +55,11 @@ def get_person_by_name(db_path, person_name):
     conn.close()
     return row
 
-def add_person(db_path, person_name, kind, crop_path):
+def add_person(db_path, person_name, kind, crop_path, clothes_crop_path=""):
     """Insert a new person row and return its new integer id."""
     conn = open_connection(db_path)
     cursor = conn.cursor()
-    cursor.execute("INSERT INTO people (name, kind, crop_path) VALUES (?, ?, ?)", (person_name, kind, crop_path))
+    cursor.execute("INSERT INTO people (name, kind, crop_path, clothes_crop_path) VALUES (?, ?, ?, ?)", (person_name, kind, crop_path, clothes_crop_path))
     person_id = cursor.lastrowid
     conn.commit()
     conn.close()
@@ -51,6 +70,14 @@ def update_person_crop(db_path, person_id, crop_path):
     conn = open_connection(db_path)
     cursor = conn.cursor()
     cursor.execute("UPDATE people SET crop_path = ? WHERE id = ?", (crop_path, person_id))
+    conn.commit()
+    conn.close()
+
+def update_person_clothes_crop(db_path, person_id, clothes_crop_path):
+    """Save the torso clothes crop path for an existing person."""
+    conn = open_connection(db_path)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE people SET clothes_crop_path = ? WHERE id = ?", (clothes_crop_path, person_id))
     conn.commit()
     conn.close()
 
@@ -96,15 +123,15 @@ def next_unknown_number(db_path):
     conn.close()
     return count + 1
 
-def list_people(db_path, include_empty=False):
-    """Return saved people with appearance counts, most recently seen first."""
+def list_people(db_path=None, include_empty=False):
+    """Return saved people with crops and appearance counts, most recently seen first."""
     conn = open_connection(db_path)
     cursor = conn.cursor()
     join_type = "LEFT JOIN" if include_empty else "JOIN"
     order_by = "people.id ASC" if include_empty else "MAX(appearances.id) DESC"
     cursor.execute(
         f"SELECT people.id, people.name, people.kind, people.crop_path, "
-        f"COUNT(appearances.id) AS appearance_count "
+        f"COALESCE(people.clothes_crop_path, ''), COUNT(appearances.id) AS appearance_count "
         f"FROM people {join_type} appearances ON people.id = appearances.person_id "
         f"GROUP BY people.id ORDER BY {order_by}"
     )
@@ -121,13 +148,26 @@ def list_appearances(db_path, person_id):
     conn.close()
     return rows
 
-def reset_all(db_path, data_folder):
-    """Delete the database and data/ pictures without touching known/."""
-    if os.path.exists(data_folder):
-        shutil.rmtree(data_folder)
-    if os.path.exists(db_path):
-        os.remove(db_path)
-    init_db(db_path)
+def reset_all(db_path=None, data_folder=None):
+    """Delete the database and data pictures without touching known/."""
+    target_folder = data_folder or _data_dir
+    target_db = get_db_path(db_path)
+    if os.path.exists(target_folder):
+        shutil.rmtree(target_folder)
+    if os.path.exists(target_db):
+        os.remove(target_db)
+    init_db(target_db)
+
+def clear_runtime_data(db_path=None):
+    """Clear Unknown people, appearances, and seen_together while keeping Known people."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM appearances")
+    cur.execute("DELETE FROM seen_together")
+    cur.execute("DELETE FROM fingerprints WHERE person_id IN (SELECT id FROM people WHERE kind != 'known')")
+    cur.execute("DELETE FROM people WHERE kind != 'known'")
+    conn.commit()
+    conn.close()
 
 def add_seen_together(db_path, person_a, person_b):
     """Record two distinct person IDs seen in the same analysed frame."""
