@@ -56,6 +56,10 @@ def is_good_face(face, min_score=0.9, min_pixels=60, max_nose_offset=0.25):
     eye_midpoint_x = (right_eye_x + left_eye_x) / 2.0
     return abs(nose_x - eye_midpoint_x) <= max_nose_offset * eye_distance
 
+def is_usable_face(face, min_score=0.80, min_pixels=44, max_nose_offset=0.40):
+    """Return True for relaxed-gate faces usable only for Known-person matching."""
+    return is_good_face(face, min_score, min_pixels, max_nose_offset)
+
 def torso_box(frame, face, min_torso_pixels=20):
     """Return clipped (left, top, right, bottom) torso box below face, or None if too small."""
     frame_height, frame_width = frame.shape[:2]

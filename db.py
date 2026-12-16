@@ -18,6 +18,7 @@ def create_tables(cursor):
     # Store source ('face' or 'clothes') because face and clothes vectors have different lengths.
     cursor.execute("CREATE TABLE IF NOT EXISTS fingerprints (person_id INTEGER, source TEXT DEFAULT 'face', vector BLOB)")
     cursor.execute("CREATE TABLE IF NOT EXISTS appearances (id INTEGER PRIMARY KEY, person_id INTEGER, clip_seconds REAL, frame_path TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS seen_together (person_a INTEGER, person_b INTEGER, PRIMARY KEY (person_a, person_b))")
 
 def init_db(db_path):
     """Initialize the SQLite database tables if they do not exist yet."""
@@ -90,7 +91,7 @@ def next_unknown_number(db_path):
     """Return the next number to use for a brand-new Unknown person."""
     conn = open_connection(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM people WHERE kind = 'unknown'")
+    cursor.execute("SELECT COALESCE(MAX(CAST(SUBSTR(name, 9) AS INTEGER)), 0) FROM people WHERE kind = 'unknown'")
     count = cursor.fetchone()[0]
     conn.close()
     return count + 1
@@ -127,3 +128,31 @@ def reset_all(db_path, data_folder):
     if os.path.exists(db_path):
         os.remove(db_path)
     init_db(db_path)
+
+def add_seen_together(db_path, person_a, person_b):
+    """Record two distinct person IDs seen in the same analysed frame."""
+    low, high = (person_a, person_b) if person_a < person_b else (person_b, person_a)
+    if low == high:
+        return
+    conn = open_connection(db_path)
+    conn.cursor().execute("INSERT OR IGNORE INTO seen_together (person_a, person_b) VALUES (?, ?)", (low, high))
+    conn.commit()
+    conn.close()
+
+def list_seen_together(db_path):
+    """Return a set of (person_a, person_b) tuples ever seen together."""
+    conn = open_connection(db_path)
+    rows = conn.cursor().execute("SELECT person_a, person_b FROM seen_together").fetchall()
+    conn.close()
+    return {(row[0], row[1]) for row in rows}
+
+def merge_people(db_path, keep_id, drop_id):
+    """Move fingerprints and visits from drop_id to keep_id, then delete drop_id."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    cur.execute("UPDATE fingerprints SET person_id = ? WHERE person_id = ?", (keep_id, drop_id))
+    cur.execute("UPDATE appearances SET person_id = ? WHERE person_id = ?", (keep_id, drop_id))
+    cur.execute("DELETE FROM seen_together WHERE person_a = ? OR person_b = ?", (drop_id, drop_id))
+    cur.execute("DELETE FROM people WHERE id = ?", (drop_id,))
+    conn.commit()
+    conn.close()

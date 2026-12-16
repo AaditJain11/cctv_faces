@@ -89,7 +89,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 
 ### Reset & Measurement
 * **Reset database and saved images (keeps `known/`):** `python app.py --reset`
-* **Measure duplicate-identity metrics on ChokePoint ground truth:** `python app.py --measure` (or `python app.py --measure test2.mp4`)
+* **Measure crowd/eye-GT metrics on ChokePoint:** `python app.py --measure --clip test.mp4` (or `--clip test_crowd.mp4`, `--clip test2.mp4`)
 
 ## 5. Constants in `app.py`
 
@@ -103,11 +103,18 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | | `FPS_REPORT_SECONDS`, `READ_WAIT_SECONDS` | `1.0`, `0.005` | Console FPS print interval and idle wait when no frame is ready |
 | **Faces** | `DETECTOR_MODEL_PATH`, `RECOGNIZER_MODEL_PATH` | `models/*.onnx` | File paths to YuNet and SFace ONNX models |
 | | `DETECT_SCORE`, `MIN_FACE_PIXELS` | `0.85`, `40` | Minimum YuNet score and box width/height to track a face |
-| | `GOOD_DETECT_SCORE`, `GOOD_FACE_PIXELS`, `GOOD_NOSE_OFFSET_RATIO` | `0.9`, `60`, `0.25` | Gate requiring sharp, large, mostly frontal faces before matching |
+| | `GOOD_DETECT_SCORE`, `GOOD_FACE_PIXELS`, `GOOD_NOSE_OFFSET_RATIO` | `0.9`, `60`, `0.25` | Strict gate required for Unknown cards and saved fingerprints |
+| | `RELAXED_DETECT_SCORE`, `RELAXED_FACE_PIXELS`, `RELAXED_NOSE_OFFSET_RATIO` | `0.80`, `44`, `0.40` | Relaxed gate usable only for Known-person matching |
+| | `FAST_KNOWN_SCORE`, `FAST_KNOWN_MARGIN` | `0.60`, `0.10` | Single-frame high-confidence Known fast-path thresholds |
+| | `VOTE_AGREE_MIN`, `REVERIFY_EVERY`, `REVERIFY_MIN`, `REVERIFY_FAILS_NEEDED` | `0.5`, `15`, `0.25`, `2` | Vote agreement gate and periodic re-verification reset thresholds |
+| | `CONFIRM_GOOD_FACES`, `MAX_FINGERPRINTS_PER_FRAME` | `5`, `4` | Strict faces to save a new Unknown; per-frame SFace budget |
 | | `MATCH_THRESHOLD`, `MATCH_MARGIN` | `0.45`, `0.05` | Minimum cosine score and runner-up margin to call a face Known |
-| **Tracking** | `TRACK_IOU_MIN`, `TRACK_MAX_MISSED` | `0.3`, `5` | Minimum box overlap to continue a track; missed frames before dropping |
+| **Tracking** | `ANALYSE_EVERY_N_FRAMES`, `TRACK_MAX_MISSED_FRAMES` | `3`, `15` | Analyse every Nth frame; raw-frame absence budget (~0.5s at 30 FPS) |
+| | `TRACK_IOU_MIN`, `TRACK_MIN_HITS`, `OVERLAP_SKIP_IOU` | `0.3`, `2`, `0.2` | IoU gate, min hits before drawing/deciding, and overlap skip gate |
+| | `TRACK_CENTRE_DISTANCE`, `TRACK_SIZE_RATIO_MIN`, `TRACK_SIZE_RATIO_MAX` | `0.75`, `0.6`, `1.6` | Centre-distance and size-ratio fallback when IoU < `TRACK_IOU_MIN` |
 | | `VOTES_NEEDED`, `NEW_APPEARANCE_GAP_SECONDS` | `3`, `5` | Good frames averaged before deciding; gap before logging a new appearance |
 | **Unknown people** | `UNKNOWN_MATCH_THRESHOLD` | `0.42` | Cosine score needed to rejoin an existing Unknown person |
+| | `MERGE_EVERY_SECONDS`, `MERGE_THRESHOLD` | `30`, `0.60` | Periodic Unknown gallery cleanup interval and cosine merge gate |
 | | `MAX_UNKNOWN_FINGERPRINTS`, `NEW_LOOK_BELOW` | `5`, `0.80` | Max saved face looks per Unknown; adds a new look when best score < 0.80 |
 | **Clothes** | `USE_CLOTHES`, `DRAW_TORSO_BOX`, `TORSO_COLOR` | `True`, `False`, `(255, 0, 0)` | Enables HSV clothes matching and optional debug torso rectangle |
 | | `MIN_TORSO_PIXELS`, `MAX_CLOTHES_FINGERPRINTS` | `20`, `5` | Minimum torso crop size and max saved outfits per Unknown |
@@ -115,7 +122,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | **Web** | `WEB_HOST`, `WEB_PORT`, `STREAM_SLEEP_SECONDS` | `"127.0.0.1"`, `5000`, `0.03` | Flask bind address, port, and MJPEG stream frame interval |
 | | `KNOWN_COLOR`, `UNKNOWN_COLOR`, `GREY_COLOR`, `FPS_TEXT_COLOR` | BGR tuples | Box and label colors for Known, Unknown, pending tracks, and FPS |
 | | `BOX_THICKNESS`, `LABEL_FONT_SCALE`, `FPS_FONT_SCALE`, `FPS_TEXT_POSITION`, `MIN_LABEL_Y`, `LABEL_Y_OFFSET` | `2`, `0.7`, `0.9`, `(10, 30)`, `20`, `8` | OpenCV overlay drawing sizes and label offsets |
-| **Measurement** | `CLIP_SEQUENCES`, `MEASURE_FPS`, `EXPECTED_KNOWN_COUNT`, `PERCENTILE_*` | Dict, `30.0`, `15`, `10/50/90` | ChokePoint folder mapping and summary percentile settings for `--measure` |
+| **Measurement** | `GROUNDTRUTH_XML_DIR`, `CLIP_SEQUENCES`, `MEASURE_FPS`, `EXPECTED_KNOWN_COUNT`, `EYE_DIST_*`, `FALSE_BOXES_PER_FRAMES`, `MS_PER_SECOND` | Paths/Dict, `30.0`, `15`, `20.0/30.0`, `1000.0`, `1000.0` | ChokePoint XML path, clip sequence mapping, and S14a measurement thresholds/scales |
 
 ## 6. Speed Table (Stage S8)
 
@@ -155,6 +162,38 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | Cards per real person | `1.03` (`29/29`) | `1.03` (`29/29`) |
 | Wrong merges | `1` | `1` |
 
+### Headline Visit-Level Results (Stage S14c–S14d)
+| Clip & Mode | Known visits (ok / wrong / Unk / nd) | Strangers called Known | Median decision | Cards/person | Wrong merges | Speed (`CPU ms/s`, real-time) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `test.mp4` **Baseline** | `15` / `0` / `0` / `0` | `0/14` (`0.0%`) | `1.63s` | `1.00` (`29/29`) | `0` | `1444 ms/s` (`0.69x`) |
+| `test.mp4` **Final** | **`15` / `0` / `0` / `0`** | **`0/14` (`0.0%`)** | **`1.40s`** | **`1.00` (`29/29`)** | **`0`** | **`453 ms/s` (`2.21x`)** |
+| `test2.mp4` **Baseline** | `15` / `0` / `0` / `0` | `0/14` (`0.0%`) | `1.47s` | `1.00` (`29/29`) | `0` | `1372 ms/s` (`0.73x`) |
+| `test2.mp4` **Final** | **`15` / `0` / `0` / `0`** | **`0/14` (`0.0%`)** | **`0.90s`** | **`1.00` (`26/26`)** | **`0`** | **`488 ms/s` (`2.05x`)** |
+| `test3.mp4` (`P2E_S3_C3`) **Final** | **`15` / `0` / `0` / `0`** | **`0/14` (`0.0%`)** | **`0.70s`** | **`1.00` (`15/15`)** | **`0`** | **`383 ms/s` (`2.61x`)** |
+| `test_crowd.mp4` **Final** | N/A (no `P2E_S5` XML) | N/A (`21` cards) | N/A | N/A | `0` merges | `508 ms/s` (`1.97x`) |
+| `test_crowd3.mp4` **Final** | N/A (3x `test_crowd`) | N/A (`21 -> 22 -> 22`) | N/A | N/A | `0` merges | `663 ms/s` (`1.51x`) |
+
+### Secondary Per-Face & Tracking Details
+Faces in the first part of every visit, and faces that fail the quality gates, count as "not decided" (median `1.4s`). Baseline was measured on every frame and final on every 3rd frame, so raw counts differ while percentages compare directly.
+
+| Clip & Mode | Recall (`<20` / `20–30` / `>=30`) | False / 1k (analysed / video) | Gates (strict / usable) | All GT Known faces (ok / wrong / Unk / nd) | Strangers Known faces | Mixed / Stuck (GT / non-GT) | Detect / fp ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `test.mp4` **Baseline** | `20.0%` / `97.0%` / `99.8%` | `58.3` / `58.3` | `44.5%` / `81.1%` | `34.6%` (`399/1153`, `0`, `0`, `754`) | `0/1081` (`0.0%`) | `0/53` / `0/29` (`0.0%`) / `24/24` | `47.5` / `0.6 ms` |
+| `test.mp4` **Final** | `19.7%` / `96.0%` / `99.3%` | `40.7` / `13.6` | `45.1%` / `81.7%` | `63.0%` (`243/386`, `0`, `0`, `143`) | `0/364` (`0.0%`) | `0/49` / `0/29` (`0.0%`) / `17/20` | `41.6` / `3.6 ms` |
+| `test2.mp4` **Baseline** | `29.2%` / `95.1%` / `98.7%` | `14.9` / `14.9` | `47.0%` / `86.9%` | `36.6%` (`365/998`, `0`, `0`, `633`) | `0/966` (`0.0%`) | `0/30` / `0/29` (`0.0%`) / `1/1` | `45.2` / `0.6 ms` |
+| `test2.mp4` **Final** | `28.5%` / `96.1%` / `98.5%` | `15.8` / `5.3` | `47.8%` / `86.5%` | `71.2%` (`237/333`, `0`, `0`, `96`) | `0/319` (`0.0%`) | `0/29` / `3/29` (`10.3%`) / `0/0` | `45.4` / `3.4 ms` |
+| `test3.mp4` (`C3`) **Final** | `58.1%` / `96.9%` / `0/0` | `10.2` / `3.4` | `1.2%` / `59.1%` | `37.8%` (`71/188`, `0`, `0`, `117`) | `0/157` (`0.0%`) | `0/28` / `13/28` (`46.4%`) / `0/0` | `37.0` / `1.3 ms` |
+| `test_crowd.mp4` **Final** | N/A | N/A | `39.7%` / `84.9%` | N/A | N/A | N/A / `2/24` (`8.3%`) | `35.6` / `15.2 ms` |
+| `test_crowd3.mp4` **Final** | N/A | N/A | `40.2%` / `85.0%` | N/A | N/A | N/A / `4/72` (`5.6%`) | `46.5` / `19.8 ms` |
+
+### `CONFIRM_GOOD_FACES` Sweep & Undecided Strangers (Stage S14d)
+* **`test2.mp4` undecided strangers (`confirm=5`)**: `0018` (`16` hits, `3` strict, `137 px`, `0.92` score, `0.03` nose offset), `0029` (`18` hits, `2` strict, `181 px`, `0.92`, `0.32`), and `0026` (`4` hits, `2` strict, `120 px`, `0.92`, `0.02`). Per-frame checks showed `0` drops from `OVERLAP_SKIP_IOU` or `MAX_FINGERPRINTS_PER_FRAME`; `0018`/`0029` were held back by detector score, pixel size, and pose, while `0026` only appeared for 4 analysed frames (`1` rejected by `VOTE_AGREE_MIN`).
+* **`CONFIRM_GOOD_FACES` sweep (`5` / `4` / `3`)**: `test.mp4` stayed at `29/29` cards (`1.00` cards/person, `0` wrong merges, `0` strangers called Known; median decision `1.40s` -> `1.30s` -> `1.20s`). `test2.mp4` stayed at `0` wrong merges and `0` strangers called Known, gaining `0018` at `confirm=3` (`26/26` -> `26/26` -> `27/27`, stranger visits decided `11/14` -> `11/14` -> `12/14`). On `test_crowd.mp4`, total cards went `21` (`9` Unknown) at `confirm=5` to `23` (`11` Unknown) at `confirm=4` and `3`, with `0` merges.
+
+#### What Is and Is Not Verified
+* **Verified**: Visit-level Known/stranger accuracy (`15/15` Known visits, `0` stranger false positives, `0` wrong merges) and `1.51x–2.78x` real-time CPU speed on `test.mp4`, `test2.mp4`, `test3.mp4` (`P2E_S3_C3`), `test_crowd.mp4`, and 3-pass `test_crowd3.mp4` (`21 -> 22 -> 22` cards, `0` merges), plus the `CONFIRM_GOOD_FACES` (`5/4/3`) sweep.
+* **Not verified yet**: Leaving camera `C3` (`test4.mp4` — `P2L_S3_C3` / `P2L_S4_C3` not yet downloaded) and the 10-minute RTSP `[HEALTH]` run. Also note that on `P2E_S3_C3` (`test3.mp4`), faces top out at `52–62 px` (`0/0` with eye distance `>= 30 px`), so Known visits still hit `15/15` via the usable gate (`44 px`) while all `14` stranger visits stayed undecided (`< GOOD_FACE_PIXELS = 60`).
+
 ### Cross-Clip Validation with Frozen Constants (Stage S12)
 | Clip | Known recall | Strangers wrongly called Known | Cards per real person | Wrong merges |
 | --- | --- | --- | --- | --- |
@@ -167,7 +206,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 * **Clothes cue scope:** HSV torso matching only helps when an Unknown person returns in the same outfit within `CLOTHES_MEMORY_SECONDS` (`120`s), and can mis-link two strangers wearing similar solid-colored tops.
 * **Single-camera CPU prototype:** Runs one camera stream at a time in Flask/OpenCV without GPU acceleration or authentication.
 * **RTSP timestamp estimation:** Clip jump timestamps in RTSP mode are estimated from elapsed wall-clock time since `app.py` connected, so starting FFmpeg and `app.py` out of sync shifts jump points slightly.
-* **Crowd ground truth unavailable:** `P2E.tar.xz` does not ship person-sorted crops for `P2E_S5_C1`, so `test_crowd.mp4` is verified visually rather than via `--measure`.
+* **Crowd ground truth unavailable:** ChokePoint's `groundtruth.tar.xz` and `P2E.tar.xz` only cover `S1`–`S4`, so `test_crowd.mp4` (`P2E_S5_C1.1`) reports GT-free metrics (**c**, **g**, **h**, and card count) in `--measure`.
 
 ## 9. PRD Stage-by-Stage Done-When Checks
 
@@ -183,3 +222,6 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | **S11** | HSV torso clothes cue + `USE_CLOTHES` toggle verified against `P2E_S3_C1` | Pass |
 | **S12** | Frozen-constant validation on `test.mp4` and `test2.mp4` (`test_crowd.mp4` built) | Pass |
 | **S13** | Code cleanup (`<= 20` lines/fn, docstrings, grouped constants) and full `README.md` | Pass |
+| **S14a** | Eye-position XML `--measure --clip` baseline on `test.mp4` and `test_crowd.mp4` | Pass |
+| **S14b** | Two-gate voting, velocity/greedy tracking, confirmation, and Unknown gallery cleanup | Pass |
+| **S14c** | Consistent all-GT-face definitions, `--baseline`, `test2.mp4` frozen check, and `--review` | Pass |

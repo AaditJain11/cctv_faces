@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import sys
@@ -5,6 +6,7 @@ import tempfile
 import threading
 import time
 import traceback
+import xml.etree.ElementTree as ET
 
 # Force TCP transport so RTSP frames do not drop or pixelate over UDP.
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
@@ -26,6 +28,8 @@ FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
 DEFAULT_CLIP_FPS = 30.0
 MIN_CLIP_DURATION_SECONDS = 1.0
 FPS_REPORT_SECONDS = 1.0
+# Print RTSP live-run health (FPS, lag, cards, tracks) once per this many seconds.
+STATS_EVERY_SECONDS = 60
 READ_WAIT_SECONDS = 0.005
 
 # --- Faces ---
@@ -36,14 +40,47 @@ MIN_FACE_PIXELS = 40
 GOOD_DETECT_SCORE = 0.9
 GOOD_FACE_PIXELS = 60
 GOOD_NOSE_OFFSET_RATIO = 0.25
+# Relaxed gate for Known-only votes so angled or mid-distance faces still help name Known people.
+RELAXED_DETECT_SCORE = 0.80
+RELAXED_FACE_PIXELS = 44
+RELAXED_NOSE_OFFSET_RATIO = 0.40
 MATCH_THRESHOLD = 0.45
 # Best Known person must beat the second-best different person by this margin.
 MATCH_MARGIN = 0.05
+# High-confidence single-frame Known match bypasses waiting for multiple votes.
+FAST_KNOWN_SCORE = 0.60
+FAST_KNOWN_MARGIN = 0.10
 
 # --- Tracking ---
 TRACK_IOU_MIN = 0.3
-TRACK_MAX_MISSED = 5
-VOTES_NEEDED = 3
+# Analyse one out of every N frames so CPU time stays below real-time video speed.
+ANALYSE_EVERY_N_FRAMES = 3
+# Drop tracks after this many raw video frames of absence (~0.5s at 30 FPS) regardless of N.
+TRACK_MAX_MISSED_FRAMES = 15
+# Two usable votes suffice for Known; Unknowns still wait for three strict votes.
+KNOWN_VOTES_NEEDED = 2
+UNKNOWN_VOTES_NEEDED = 3
+# Ignore one-frame detector blips until a track is seen in at least this many frames.
+TRACK_MIN_HITS = 2
+# Fallback centre-distance (fraction of larger side) and size-ratio bounds when IoU < TRACK_IOU_MIN.
+TRACK_CENTRE_DISTANCE = 0.75
+TRACK_SIZE_RATIO_MIN = 0.6
+TRACK_SIZE_RATIO_MAX = 1.6
+# Skip fingerprinting overlapping active tracks because faces may be partly hidden.
+OVERLAP_SKIP_IOU = 0.2
+# Minimum cosine similarity with a track's current average before adding a new vote.
+VOTE_AGREE_MIN = 0.5
+# Re-verify decided tracks periodically to catch ID swaps after occlusion.
+REVERIFY_EVERY = 15
+REVERIFY_MIN = 0.25
+REVERIFY_FAILS_NEEDED = 2
+# Require this many strict faces before creating a brand-new Unknown card in SQLite.
+CONFIRM_GOOD_FACES = 5
+# Cap new SFace fingerprints per analysed frame, serving longest-waiting tracks first.
+MAX_FINGERPRINTS_PER_FRAME = 4
+# Periodically merge duplicate Unknown cards that look alike and were never seen together.
+MERGE_EVERY_SECONDS = 30
+MERGE_THRESHOLD = 0.60
 NEW_APPEARANCE_GAP_SECONDS = 5
 
 # --- Unknown people ---
@@ -78,31 +115,57 @@ MIN_LABEL_Y = 20
 LABEL_Y_OFFSET = 8
 
 # --- Measurement ---
+GROUNDTRUTH_XML_DIR = os.path.join("D:\\chokepoint", "groundtruth")
 CLIP_SEQUENCES = {
-    "test.mp4": (
-        os.path.join("D:\\chokepoint", "P2E_S3_C1"),
-        [os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.1"), os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.2")],
-    ),
-    "test2.mp4": (
-        os.path.join("D:\\chokepoint", "P2E_S4_C1"),
-        [os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.1"), os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.2")],
-    ),
-    "test_crowd.mp4": (
-        os.path.join("D:\\chokepoint", "P2E_S5_C1"),
-        [os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1")],
-    ),
+    "test.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2E_S3_C1.2"),
+    ],
+    "test2.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2E_S4_C1.2"),
+    ],
+    "test_crowd.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1"),
+    ],
+    "test_crowd3.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2E_S5_C1.1"),
+    ],
+    "test3.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2E_S3_C3.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2E_S3_C3.2"),
+    ],
+    "test4.mp4": [
+        os.path.join("D:\\chokepoint", "orig", "P2L_S3_C3.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2L_S3_C3.2"),
+        os.path.join("D:\\chokepoint", "orig", "P2L_S4_C3.1"),
+        os.path.join("D:\\chokepoint", "orig", "P2L_S4_C3.2"),
+    ],
 }
 MEASURE_FPS = 30.0
 EXPECTED_KNOWN_COUNT = 15
-PERCENTILE_LOW = 10
-PERCENTILE_MID = 50
-PERCENTILE_HIGH = 90
+EYE_DIST_SMALL = 20.0
+EYE_DIST_LARGE = 30.0
+FALSE_BOXES_PER_FRAMES = 1000.0
+MS_PER_SECOND = 1000.0
+# Gap in seconds of absence after which a ground-truth person starts a new visit.
+VISIT_GAP_SECONDS = 1.0
+# Review grid layout for --review visual inspection of Unknown/Known cards and merges.
+REVIEW_FOLDER = os.path.join(DATA_FOLDER, "review")
+REVIEW_MERGES_FOLDER = os.path.join(REVIEW_FOLDER, "merges")
+REVIEW_MAX_CROPS = 12
+REVIEW_CROP_SIZE = 96
+REVIEW_GRID_COLS = 4
+REVIEW_HEADER_HEIGHT = 28
 
 web_app = Flask(__name__)
 frame_lock = threading.Lock()
 latest_jpeg_bytes = None
 raw_frame_lock = threading.Lock()
 latest_raw_frame = None
+latest_raw_time = 0.0
 stream_ended = False
 
 def ensure_data_folders():
@@ -282,6 +345,18 @@ def maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen
         print(f"Saved appearance: {person_name} at {clip_seconds:.1f}s")
     last_seen_seconds[person_id] = clip_seconds
 
+def draw_cached_tracks(frame, tracks):
+    """Draw existing decided or analysing track boxes on skipped non-analysed frames."""
+    for track in tracks:
+        if track["hits"] < TRACK_MIN_HITS:
+            continue
+        if track["person_id"] is None:
+            draw_face_label(frame, track["box"], "Analysing", GREY_COLOR)
+        elif track["is_known"]:
+            draw_face_label(frame, track["box"], f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR)
+        else:
+            draw_face_label(frame, track["box"], track["person_name"], UNKNOWN_COLOR)
+
 def draw_fps(frame, frames_per_second):
     """Draw the current frames-per-second number in the top-left corner."""
     label = f"FPS: {frames_per_second:.1f}"
@@ -313,42 +388,85 @@ def box_iou(box_a, box_b):
 def new_track(face_box):
     """Create a fresh face track dictionary with no decided identity yet."""
     return {
-        "box": face_box,
-        "missed_frames": 0,
-        "fingerprints": [],
-        "clothes_fingerprints": [],
-        "person_id": None,
-        "person_name": None,
-        "is_known": False,
-        "score": 0.0,
+        "box": face_box, "last_box": face_box, "velocity": (0.0, 0.0),
+        "missed_frames": 0, "hits": 1, "wait_frames": 0, "decided_frames": 0, "reverify_fails": 0,
+        "known_votes": [], "strict_votes": [], "clothes_fingerprints": [],
+        "person_id": None, "person_name": None, "is_known": False, "score": 0.0,
     }
 
-def match_or_create_track(face, tracks, matched_indices):
-    """Match a detected face to the highest-IoU track or start a new track."""
-    face_box = [float(face[0]), float(face[1]), float(face[2]), float(face[3])]
-    best_index, best_iou = None, 0.0
-    for index, track in enumerate(tracks):
-        if index in matched_indices:
-            continue
-        iou = box_iou(face_box, track["box"])
-        if iou >= TRACK_IOU_MIN and iou > best_iou:
-            best_index, best_iou = index, iou
-    if best_index is not None:
-        tracks[best_index]["box"] = face_box
-        tracks[best_index]["missed_frames"] = 0
-        matched_indices.add(best_index)
-        return tracks[best_index]
-    tracks.append(new_track(face_box))
-    matched_indices.add(len(tracks) - 1)
-    return tracks[-1]
+def track_pair_score(face_box, track_box):
+    """Return (iou, -dist) if pair passes IoU or centre-distance + size-ratio gate, else None."""
+    iou = box_iou(face_box, track_box)
+    fcx, fcy = face_box[0] + face_box[2] / 2.0, face_box[1] + face_box[3] / 2.0
+    tcx, tcy = track_box[0] + track_box[2] / 2.0, track_box[1] + track_box[3] / 2.0
+    dist = math.hypot(fcx - tcx, fcy - tcy)
+    if iou >= TRACK_IOU_MIN:
+        return (iou, -dist)
+    max_side = max(face_box[2], face_box[3], track_box[2], track_box[3], 1.0)
+    ratio = max(face_box[2], face_box[3]) / max(track_box[2], track_box[3], 1.0)
+    if dist <= TRACK_CENTRE_DISTANCE * max_side and TRACK_SIZE_RATIO_MIN <= ratio <= TRACK_SIZE_RATIO_MAX:
+        return (iou, -dist)
+    return None
 
-def prune_missed_tracks(tracks, matched_indices):
-    """Increment missed counts on unmatched tracks and drop tracks missing too long."""
+def update_matched_track(track, face_box):
+    """Update matched track box, velocity from last two matches, and hit count."""
+    steps = track["missed_frames"] + 1
+    lcx, lcy = track["last_box"][0] + track["last_box"][2] / 2.0, track["last_box"][1] + track["last_box"][3] / 2.0
+    ncx, ncy = face_box[0] + face_box[2] / 2.0, face_box[1] + face_box[3] / 2.0
+    track["velocity"] = ((ncx - lcx) / steps, (ncy - lcy) / steps)
+    track["last_box"], track["box"], track["missed_frames"] = face_box, face_box, 0
+    track["hits"] += 1
+
+def ranked_track_pairs(boxes, tracks):
+    """Return valid (iou, -dist, track_index, face_index) pairs sorted highest first."""
+    cands = []
+    for ti, track in enumerate(tracks):
+        for fi, fbox in enumerate(boxes):
+            sc = track_pair_score(fbox, track["box"])
+            if sc is not None:
+                cands.append((sc[0], sc[1], ti, fi))
+    return sorted(cands, reverse=True)
+
+def match_faces_to_tracks(detected_faces, tracks):
+    """Greedily match (track, face) pairs by highest IoU, returning (face_tracks, matched_indices)."""
+    boxes = [[float(f[0]), float(f[1]), float(f[2]), float(f[3])] for f in detected_faces]
+    matched_t, face_tracks = set(), [None] * len(boxes)
+    for _, _, ti, fi in ranked_track_pairs(boxes, tracks):
+        if ti not in matched_t and face_tracks[fi] is None:
+            matched_t.add(ti)
+            update_matched_track(tracks[ti], boxes[fi])
+            face_tracks[fi] = tracks[ti]
+    for fi, fbox in enumerate(boxes):
+        if face_tracks[fi] is None:
+            tracks.append(new_track(fbox))
+            matched_t.add(len(tracks) - 1)
+            face_tracks[fi] = tracks[-1]
+    return face_tracks, matched_t
+
+def find_overlapping_tracks(tracks, matched_indices):
+    """Return set of track ids for matched tracks overlapping another by OVERLAP_SKIP_IOU."""
+    active = [tracks[i] for i in matched_indices]
+    overlapping = set()
+    for i in range(len(active)):
+        for j in range(i + 1, len(active)):
+            if box_iou(active[i]["box"], active[j]["box"]) >= OVERLAP_SKIP_IOU:
+                overlapping.add(id(active[i]))
+                overlapping.add(id(active[j]))
+    return overlapping
+
+def max_missed_for(every_n):
+    """Return allowed missed analysed frames so absence time stays constant across N."""
+    return max(1, round(TRACK_MAX_MISSED_FRAMES / every_n))
+
+def prune_missed_tracks(tracks, matched_indices, max_missed):
+    """Advance unmatched tracks by velocity and drop tracks missing too long."""
     kept_tracks = []
     for index, track in enumerate(tracks):
         if index not in matched_indices:
-            track["missed_frames"] = track["missed_frames"] + 1
-        if track["missed_frames"] <= TRACK_MAX_MISSED:
+            track["missed_frames"] += 1
+            vx, vy = track["velocity"]
+            track["box"] = [track["box"][0] + vx, track["box"][1] + vy, track["box"][2], track["box"][3]]
+        if track["missed_frames"] <= max_missed:
             kept_tracks.append(track)
     tracks[:] = kept_tracks
 
@@ -369,154 +487,557 @@ def join_existing_unknown(averaged_face, averaged_clothes, unknown_people, unkno
             return clothes_id, clothes_name, face_score
     return None, None, score
 
-def decide_track_identity(frame, face, averaged_face, averaged_clothes, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
-    """Decide Known (face only), existing Unknown (face or clothes), or new Unknown once."""
-    person_id, person_name, score, second_score = best_known_match(averaged_face, known_people)
-    if person_id is not None and score >= MATCH_THRESHOLD and (score - second_score) >= MATCH_MARGIN:
-        return person_id, person_name, score, True
-    joined_id, joined_name, joined_score = join_existing_unknown(averaged_face, averaged_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes)
-    if joined_id is not None:
-        return joined_id, joined_name, joined_score, False
-    new_id, new_name = record_new_unknown(frame, face, averaged_face, averaged_clothes if use_clothes else None, unknown_people, unknown_clothes)
-    return new_id, new_name, joined_score, False
+def vote_agrees(fingerprint, votes):
+    """Return True if votes is empty or fingerprint agrees with their average."""
+    if not votes:
+        return True
+    return faces.cosine_score(fingerprint, faces.average_fingerprints(votes)) >= VOTE_AGREE_MIN
 
-def collect_track_votes(frame, face, track, recognizer, use_clothes):
-    """Append one good-face fingerprint (and optional clothes histogram) to track."""
-    track["fingerprints"].append(faces.make_fingerprint(recognizer, frame, face))
+def collect_track_votes(frame, face, track, recognizer, is_strict, use_clothes):
+    """Append agreeing usable fingerprint to known_votes and strict-only to strict_votes."""
+    fingerprint = faces.make_fingerprint(recognizer, frame, face)
+    if vote_agrees(fingerprint, track["known_votes"]):
+        track["known_votes"].append(fingerprint)
+    if not is_strict:
+        return
+    if vote_agrees(fingerprint, track["strict_votes"]):
+        track["strict_votes"].append(fingerprint)
     if use_clothes and len(track["clothes_fingerprints"]) < MAX_CLOTHES_FINGERPRINTS:
         clothes_vector = faces.clothes_fingerprint(frame, face, MIN_TORSO_PIXELS)
         if clothes_vector is not None:
             track["clothes_fingerprints"].append(clothes_vector)
 
-def process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
-    """Collect good-face votes until decided, then keep the track identity for life."""
-    if not faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO):
+def try_fast_known(track, known_people):
+    """Decide Known immediately when the latest usable vote clears the fast-path gate."""
+    pid, pname, score, second_score = best_known_match(track["known_votes"][-1], known_people)
+    if pid is not None and score >= FAST_KNOWN_SCORE and (score - second_score) >= FAST_KNOWN_MARGIN:
+        track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, True, score
+        return True
+    return False
+
+def try_decide_unknown(frame, face, track, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
+    """Join an existing Unknown at 3 strict votes, or create a new Unknown at 5."""
+    avg_strict = faces.average_fingerprints(track["strict_votes"])
+    avg_clothes = faces.average_fingerprints(track["clothes_fingerprints"]) if use_clothes and track["clothes_fingerprints"] else None
+    pid, pname, score = join_existing_unknown(avg_strict, avg_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes)
+    if pid is None:
+        if len(track["strict_votes"]) < CONFIRM_GOOD_FACES:
+            return False
+        pid, pname = record_new_unknown(frame, face, avg_strict, avg_clothes if use_clothes else None, unknown_people, unknown_clothes)
+    track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, False, score
+    return True
+
+def try_decide_track(frame, face, track, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
+    """Try fast Known, averaged Known (2 votes), or confirmed Unknown."""
+    if track["known_votes"] and try_fast_known(track, known_people):
+        return True
+    if len(track["known_votes"]) >= KNOWN_VOTES_NEEDED:
+        pid, pname, score, second_score = best_known_match(faces.average_fingerprints(track["known_votes"]), known_people)
+        if pid is not None and score >= MATCH_THRESHOLD and (score - second_score) >= MATCH_MARGIN:
+            track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, True, score
+            return True
+    if len(track["strict_votes"]) >= UNKNOWN_VOTES_NEEDED:
+        return try_decide_unknown(frame, face, track, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes)
+    return False
+
+def reset_track_identity(track):
+    """Clear a track's identity and votes after consecutive re-verification failures."""
+    track["person_id"], track["person_name"], track["is_known"], track["score"] = None, None, False, 0.0
+    track["known_votes"], track["strict_votes"], track["clothes_fingerprints"] = [], [], []
+    track["decided_frames"], track["reverify_fails"] = 0, 0
+
+def maybe_reverify_track(frame, face, track, recognizer, known_people, unknown_people):
+    """Periodically re-check a decided track and reset it if it fails twice in a row."""
+    track["decided_frames"] += 1
+    if track["decided_frames"] % REVERIFY_EVERY != 0:
+        return
+    pool = known_people if track["is_known"] else unknown_people
+    score = best_score_for_person(faces.make_fingerprint(recognizer, frame, face), track["person_id"], pool)
+    if score < REVERIFY_MIN:
+        track["reverify_fails"] += 1
+        if track["reverify_fails"] >= REVERIFY_FAILS_NEEDED:
+            reset_track_identity(track)
+    else:
+        track["reverify_fails"] = 0
+
+def process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes, skip_fp=False):
+    """Collect agreeing votes until decided, then re-verify periodically."""
+    is_strict = faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO)
+    is_usable = is_strict or faces.is_usable_face(face, RELAXED_DETECT_SCORE, RELAXED_FACE_PIXELS, RELAXED_NOSE_OFFSET_RATIO)
+    if not is_usable:
         return None, "...", GREY_COLOR
     if track["person_id"] is None:
-        collect_track_votes(frame, face, track, recognizer, use_clothes)
-        if len(track["fingerprints"]) < VOTES_NEEDED:
+        if skip_fp:
             return None, "Analysing", GREY_COLOR
-        averaged_face = faces.average_fingerprints(track["fingerprints"])
-        averaged_clothes = faces.average_fingerprints(track["clothes_fingerprints"]) if use_clothes and track["clothes_fingerprints"] else None
-        pid, pname, score, is_known = decide_track_identity(frame, face, averaged_face, averaged_clothes, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes)
-        track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, is_known, score
+        collect_track_votes(frame, face, track, recognizer, is_strict, use_clothes)
+        if not try_decide_track(frame, face, track, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
+            return None, "Analysing", GREY_COLOR
+    elif not skip_fp:
+        maybe_reverify_track(frame, face, track, recognizer, known_people, unknown_people)
+        if track["person_id"] is None:
+            return None, "Analysing", GREY_COLOR
     if not track["is_known"]:
         unknown_last_seen[track["person_id"]] = clip_seconds
-    if track["is_known"]:
-        return track["person_id"], f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR
-    return track["person_id"], track["person_name"], UNKNOWN_COLOR
+    return (track["person_id"], f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR) if track["is_known"] else (track["person_id"], track["person_name"], UNKNOWN_COLOR)
+
+def record_seen_together(tracks, matched_indices):
+    """Record every pair of distinct decided person IDs active in the same frame."""
+    active_ids = sorted({tracks[i]["person_id"] for i in matched_indices if tracks[i]["person_id"] is not None})
+    for idx_a in range(len(active_ids)):
+        for idx_b in range(idx_a + 1, len(active_ids)):
+            db.add_seen_together(DB_PATH, active_ids[idx_a], active_ids[idx_b])
+
+def average_unknown_vectors(unknown_people):
+    """Return sorted list of (person_id, person_name, avg_vector) for Unknowns."""
+    grouped, names = {}, {}
+    for pid, pname, vec in unknown_people:
+        names[pid] = pname
+        grouped.setdefault(pid, []).append(vec)
+    return [(pid, names[pid], faces.average_fingerprints(grouped[pid])) for pid in sorted(grouped)]
+
+def apply_merge_in_memory(keep_id, keep_name, drop_id, unknown_people, unknown_clothes, tracks):
+    """Reassign in-memory fingerprints and active tracks from drop_id to keep_id."""
+    unknown_people[:] = [(keep_id if p == drop_id else p, keep_name if p == drop_id else n, v) for p, n, v in unknown_people]
+    unknown_clothes[:] = [(keep_id if p == drop_id else p, keep_name if p == drop_id else n, v) for p, n, v in unknown_clothes]
+    for track in tracks:
+        if track["person_id"] == drop_id:
+            track["person_id"], track["person_name"] = keep_id, keep_name
+
+def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clothes, tracks):
+    """Merge drop_item into keep_item when cosine >= MERGE_THRESHOLD and never seen together."""
+    keep_id, keep_name, keep_vec = keep_item
+    drop_id, drop_name, drop_vec = drop_item
+    if (keep_id, drop_id) in seen_pairs:
+        return False
+    score = faces.cosine_score(keep_vec, drop_vec)
+    if score < MERGE_THRESHOLD:
+        return False
+    db.merge_people(DB_PATH, keep_id, drop_id)
+    apply_merge_in_memory(keep_id, keep_name, drop_id, unknown_people, unknown_clothes, tracks)
+    print(f"Merged {drop_name} into {keep_name} (score={score:.2f})")
+    return True
+
+def maybe_merge_unknowns(unknown_people, unknown_clothes, tracks):
+    """Merge similar Unknown cards never seen together and return [(keep_name, drop_name)]."""
+    avgs, seen_pairs, dropped, merges = average_unknown_vectors(unknown_people), db.list_seen_together(DB_PATH), set(), []
+    for i, keep_item in enumerate(avgs):
+        if keep_item[0] in dropped:
+            continue
+        for drop_item in avgs[i + 1:]:
+            if drop_item[0] not in dropped and merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clothes, tracks):
+                dropped.add(drop_item[0])
+                merges.append((keep_item[1], drop_item[1], faces.cosine_score(keep_item[2], drop_item[2])))
+    return merges
+
+def select_fp_tracks(detected_faces, face_tracks, overlapping):
+    """Pick up to MAX_FINGERPRINTS_PER_FRAME tracks needing fingerprints, longest-waiting first."""
+    needing = []
+    for face, track in zip(detected_faces, face_tracks):
+        if track["hits"] < TRACK_MIN_HITS or id(track) in overlapping:
+            continue
+        if not faces.is_usable_face(face, RELAXED_DETECT_SCORE, RELAXED_FACE_PIXELS, RELAXED_NOSE_OFFSET_RATIO):
+            continue
+        if track["person_id"] is None or (track["decided_frames"] + 1) % REVERIFY_EVERY == 0:
+            needing.append(track)
+    needing.sort(key=lambda t: t["wait_frames"], reverse=True)
+    allowed = {id(t) for t in needing[:MAX_FINGERPRINTS_PER_FRAME]}
+    for track in needing:
+        track["wait_frames"] = 0 if id(track) in allowed else track["wait_frames"] + 1
+    return allowed
 
 def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds):
     """Detect faces, track them across frames, and record appearances once decided."""
-    matched_indices = set()
-    for face in faces.detect_faces(detector, frame, MIN_FACE_PIXELS):
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, tracks)
+    overlapping = find_overlapping_tracks(tracks, matched_indices)
+    fp_allowed = select_fp_tracks(detected_faces, face_tracks, overlapping)
+    for face, track in zip(detected_faces, face_tracks):
+        if track["hits"] < TRACK_MIN_HITS:
+            continue
         if DRAW_TORSO_BOX:
             draw_torso_debug_box(frame, face)
-        track = match_or_create_track(face, tracks, matched_indices)
-        decided_id, label_text, box_color = process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, USE_CLOTHES)
+        decided_id, label_text, box_color = process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, USE_CLOTHES, id(track) not in fp_allowed)
         if decided_id is not None:
             maybe_save_appearance(frame, decided_id, track["person_name"], clip_seconds, last_seen_seconds)
         draw_face_label(frame, face, label_text, box_color)
-    prune_missed_tracks(tracks, matched_indices)
+    record_seen_together(tracks, matched_indices)
+    prune_missed_tracks(tracks, matched_indices, max_missed_for(ANALYSE_EVERY_N_FRAMES))
 
-def load_groundtruth_single_faces(groundtruth_folder):
-    """Return {frame_number_str: real_person_id} for ChokePoint frames with one person."""
-    if not os.path.isdir(groundtruth_folder):
-        print(f"Error: ChokePoint ground-truth folder not found at '{groundtruth_folder}'.")
-        raise SystemExit(1)
-    frame_to_people = {}
-    for real_id in sorted(os.listdir(groundtruth_folder)):
-        person_dir = os.path.join(groundtruth_folder, real_id)
-        if not os.path.isdir(person_dir):
-            continue
-        for filename in os.listdir(person_dir):
-            if filename.lower().endswith((".pgm", ".jpg", ".jpeg", ".png")):
-                frame_to_people.setdefault(os.path.splitext(filename)[0], []).append(real_id)
-    # Only single-person frames give an unambiguous ground-truth label per face.
-    return {stem: ids[0] for stem, ids in frame_to_people.items() if len(ids) == 1}
-
-def evaluate_measure_frame(frame, real_id, frame_index, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, tracks, use_clothes):
-    """Run S11 tracked matching on one ground-truth frame and return outcome tuple or None."""
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
-    # Skip frames with 0 or 2+ detections so we never pair the wrong face with real_id.
-    if len(detected_faces) != 1:
+def load_xml_groundtruth(xml_path):
+    """Parse ChokePoint XML into {frame_number: [(person_id, lx, ly, rx, ry), ...]}."""
+    if not os.path.isfile(xml_path):
         return None
-    face = detected_faces[0]
-    matched_indices = set()
-    track = match_or_create_track(face, tracks, matched_indices)
-    decided_id, _, _ = process_tracked_face(frame, face, track, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, frame_index / MEASURE_FPS, use_clothes)
-    prune_missed_tracks(tracks, matched_indices)
-    assigned_name = track["person_name"] if decided_id is not None else None
-    fingerprint = faces.make_fingerprint(recognizer, frame, face) if decided_id is not None else None
-    return real_id, assigned_name, track["is_known"], fingerprint
+    root = ET.parse(xml_path).getroot()
+    frames = {}
+    for frame_el in root.findall("frame"):
+        people = []
+        for person_el in frame_el.findall("person"):
+            le, re = person_el.find("leftEye"), person_el.find("rightEye")
+            if le is not None and re is not None:
+                people.append((person_el.get("id"), float(le.get("x")), float(le.get("y")), float(re.get("x")), float(re.get("y"))))
+        frames[frame_el.get("number")] = people
+    return frames
 
-def iter_sequence_images(sequence_folders):
-    """Yield (stem, image_path) in order across all ChokePoint sequence folders."""
-    for folder in sequence_folders:
-        if not os.path.isdir(folder):
-            print(f"Error: ChokePoint sequence folder not found at '{folder}'.")
-            raise SystemExit(1)
-        for filename in sorted(os.listdir(folder)):
-            if filename.lower().endswith((".jpg", ".jpeg", ".png")):
-                yield os.path.splitext(filename)[0], os.path.join(folder, filename)
+def eyes_inside_box(box, gt_person):
+    """Return True when both labelled eyes of gt_person lie inside [x, y, w, h]."""
+    x, y, w, h = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    _, lx, ly, rx, ry = gt_person
+    return (x <= lx <= x + w and y <= ly <= y + h) and (x <= rx <= x + w and y <= ry <= y + h)
 
-def collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, recognizer, known_people, use_clothes):
-    """Run tracked matching over ChokePoint frames and collect evaluation records."""
-    unknown_people, unknown_clothes, unknown_last_seen, tracks = [], [], {}, []
-    decided_samples, all_gt_outcomes = [], []
-    for frame_index, (stem, path) in enumerate(iter_sequence_images(sequence_folders), start=1):
-        real_id = groundtruth_by_frame.get(stem)
-        frame = cv2.imread(path) if real_id is not None else None
-        if frame is None:
-            continue
-        outcome = evaluate_measure_frame(frame, real_id, frame_index, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, tracks, use_clothes)
-        if outcome is not None:
-            all_gt_outcomes.append((outcome[0], outcome[1], outcome[2]))
-            if outcome[3] is not None:
-                decided_samples.append((outcome[0], outcome[1], outcome[3]))
-    return decided_samples, all_gt_outcomes
+def match_box_to_gt(box, gt_people):
+    """Return ('match', person_id), ('ambiguous', None), or ('false', None)."""
+    hits = [gt[0] for gt in gt_people if eyes_inside_box(box, gt)]
+    if len(hits) == 1:
+        return "match", hits[0]
+    if len(hits) > 1:
+        return "ambiguous", None
+    return "false", None
 
-def print_score_group_stats(group_label, scores):
-    """Print count, min, 10th percentile, median, 90th percentile, and max for scores."""
-    if not scores:
-        print(f"{group_label}: count=0")
+def init_measure_stats(has_gt):
+    """Create an empty dictionary of counters for S14a measurement."""
+    return {
+        "has_gt": has_gt,
+        "frames": 0,
+        "video_frames": 0,
+        "detect_s": 0.0, "fp_s": 0.0,
+        "detections": 0,
+        "good_faces": 0,
+        "usable_faces": 0,
+        "false_boxes": 0,
+        "ambiguous_boxes": 0,
+        "recall": {"<20": [0, 0], "20-30": [0, 0], ">=30": [0, 0]},
+        "outcomes": [],
+        "decided": [],
+        "cards": set(),
+        "finished_tracks": [],
+        "visits": [], "all_gt_single": [], "undecided_gt": [], "pass_cards": [], "merges": [],
+        "decided_stranger_tracks": 0, "decided_stranger_reasons": [0] * 8,
+    }
+
+def update_track_meta(face, track, track_meta):
+    """Track best width, detector score, and nose offset ratio for a track."""
+    w, sc = float(face[2]), float(face[14])
+    eye_d = abs(float(face[6]) - float(face[4]))
+    nose = abs(float(face[8]) - (float(face[4]) + float(face[6])) / 2.0) / eye_d if eye_d > 0 else 1.0
+    m = track_meta.setdefault(id(track), [0.0, 0.0, 1.0])
+    if sc > m[1]:
+        m[0], m[1], m[2] = max(m[0], w), sc, nose
+    elif w > m[0]:
+        m[0] = w
+
+def classify_strict_reason(face, track, was_decided, is_new, overlapping, fp_allowed, prev_strict):
+    """Return index 0..7 for why a face did or did not add a strict fingerprint."""
+    if is_new or was_decided:
+        return 6
+    if id(track) in overlapping:
+        return 3
+    if float(face[14]) < GOOD_DETECT_SCORE:
+        return 0
+    if float(face[2]) < GOOD_FACE_PIXELS or float(face[3]) < GOOD_FACE_PIXELS:
+        return 1
+    eye_d = abs(float(face[6]) - float(face[4]))
+    nose = abs(float(face[8]) - (float(face[4]) + float(face[6])) / 2.0) / eye_d if eye_d > 0 else 1.0
+    if nose > GOOD_NOSE_OFFSET_RATIO:
+        return 2
+    if id(track) not in fp_allowed:
+        return 4
+    return 7 if len(track["strict_votes"]) > prev_strict else 5
+
+def finalize_pruned_tracks(tracks, matched_indices, state, stats, max_missed):
+    """Record track purity, decided status, and undecided GT details before dropping."""
+    for index, track in enumerate(tracks):
+        if index not in matched_indices and track["missed_frames"] + 1 > max_missed:
+            record_finished_track(track, state, stats)
+
+def record_finished_track(track, state, stats):
+    """Store one finished track in finished_tracks, undecided_gt, and reason counts."""
+    reals = state["active_reals"].pop(id(track), set())
+    meta = state["track_meta"].pop(id(track), [0.0, 0.0, 1.0])
+    reasons = state["track_reasons"].pop(id(track), [0] * 8)
+    if track["hits"] < (1 if state["baseline"] else TRACK_MIN_HITS):
         return
-    values = np.array(scores, dtype=np.float32)
-    print(f"{group_label}: count={len(values)} | min={float(np.min(values)):.4f} | p10={float(np.percentile(values, PERCENTILE_LOW)):.4f} | median={float(np.percentile(values, PERCENTILE_MID)):.4f} | p90={float(np.percentile(values, PERCENTILE_HIGH)):.4f} | max={float(np.max(values)):.4f}")
+    decided = track["person_id"] is not None
+    stats["finished_tracks"].append((reals, decided))
+    if not decided and reals:
+        stats["undecided_gt"].append((sorted(reals), track["hits"], len(track["strict_votes"]), meta[0], meta[1], meta[2], reasons))
+    elif decided and not track["is_known"] and reals:
+        stats["decided_stranger_tracks"] += 1
+        stats["decided_stranger_reasons"] = [a + b for a, b in zip(stats["decided_stranger_reasons"], reasons)]
 
-def summarize_cosine_scores(samples):
-    """Compute pairwise cosine scores for same-person and different-person frame pairs."""
-    same_scores, diff_scores, total = [], [], len(samples)
-    for index_a in range(total):
-        real_a, _, vector_a = samples[index_a]
-        for index_b in range(index_a + 1, total):
-            real_b, _, vector_b = samples[index_b]
-            score = faces.cosine_score(vector_a, vector_b)
-            (same_scores if real_a == real_b else diff_scores).append(score)
-    print_score_group_stats("SAME real person", same_scores)
-    print_score_group_stats("DIFFERENT real people", diff_scores)
+def update_recall_buckets(gt_people, detected_faces, recall):
+    """Update eye-distance recall buckets for every ground-truth person in one frame."""
+    for gt in gt_people:
+        eye_dist = math.hypot(gt[3] - gt[1], gt[4] - gt[2])
+        bucket = "<20" if eye_dist < EYE_DIST_SMALL else ("20-30" if eye_dist < EYE_DIST_LARGE else ">=30")
+        recall[bucket][1] += 1
+        if any(eyes_inside_box(face, gt) for face in detected_faces):
+            recall[bucket][0] += 1
 
-def summarize_identity_cards(samples):
-    """Count cards per real person and wrong merges across assigned identities."""
-    real_to_ids, id_to_reals = {}, {}
-    for real_id, assigned_name, _ in samples:
-        real_to_ids.setdefault(real_id, set()).add(assigned_name)
-        id_to_reals.setdefault(assigned_name, set()).add(real_id)
-    num_real = len(real_to_ids)
-    avg_cards = sum(len(c) for c in real_to_ids.values()) / num_real if num_real else 0.0
-    wrong_merges = sum(1 for reals in id_to_reals.values() if len(reals) > 1)
-    print(f"Real people: {num_real} | Identities (cards): {len(id_to_reals)} | Avg cards per real person: {avg_cards:.2f}")
-    print(f"Wrong merges (identities with >1 real person): {wrong_merges}")
+def try_decide_unknown_baseline(frame, face, track, avg, state, clip_seconds):
+    """Join or create Unknown at 3 strict votes for --baseline."""
+    pid, pname, score = join_existing_unknown(avg, None, state["unknown"], state["clothes"], state["last_seen"], clip_seconds, False)
+    if pid is None:
+        pid, pname = record_new_unknown(frame, face, avg, None, state["unknown"], state["clothes"])
+    track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, False, score
 
-def summarize_known_recall(all_gt_outcomes, known_people):
-    """Print Known recall and stranger false positives across all evaluated GT faces."""
+def process_baseline_face(frame, face, track, recognizer, state, clip_seconds):
+    """Run Step 0 strict-only 3-vote logic when --baseline is active."""
+    if not faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO):
+        return None
+    if track["person_id"] is None:
+        track["strict_votes"].append(faces.make_fingerprint(recognizer, frame, face))
+        if len(track["strict_votes"]) < UNKNOWN_VOTES_NEEDED:
+            return None
+        avg = faces.average_fingerprints(track["strict_votes"])
+        pid, pname, score, sec = best_known_match(avg, state["known"])
+        if pid is not None and score >= MATCH_THRESHOLD and (score - sec) >= MATCH_MARGIN:
+            track["person_id"], track["person_name"], track["is_known"], track["score"] = pid, pname, True, score
+        else:
+            try_decide_unknown_baseline(frame, face, track, avg, state, clip_seconds)
+    if not track["is_known"]:
+        state["last_seen"][track["person_id"]] = clip_seconds
+    return track["person_id"]
+
+def process_measure_face(frame, face, track, gt_people, frame_index, recognizer, state, fp_allowed, stats):
+    """Track, recognise, and record S14a/c/d metrics for one detected face."""
+    if faces.is_good_face(face, GOOD_DETECT_SCORE, GOOD_FACE_PIXELS, GOOD_NOSE_OFFSET_RATIO):
+        stats["good_faces"] += 1
+    if faces.is_usable_face(face, RELAXED_DETECT_SCORE, RELAXED_FACE_PIXELS, RELAXED_NOSE_OFFSET_RATIO):
+        stats["usable_faces"] += 1
+    update_track_meta(face, track, state["track_meta"])
+    was_dec, prev_s, is_new = track["person_id"] is not None, len(track["strict_votes"]), track["hits"] < (1 if state["baseline"] else TRACK_MIN_HITS)
+    decided_id = None
+    if not is_new:
+        t1 = time.perf_counter()
+        decided_id = process_baseline_face(frame, face, track, recognizer, state, frame_index / MEASURE_FPS) if state["baseline"] else process_tracked_face(frame, face, track, recognizer, state["known"], state["unknown"], state["clothes"], state["last_seen"], frame_index / MEASURE_FPS, USE_CLOTHES, id(track) not in fp_allowed)[0]
+        stats["fp_s"] += time.perf_counter() - t1
+        if decided_id is not None:
+            stats["cards"].add(track["person_name"])
+        record_detection_gt(face, gt_people, track, decided_id, frame_index / MEASURE_FPS, state, stats)
+    idx = classify_strict_reason(face, track, was_dec, is_new, state["overlapping"], fp_allowed, prev_s)
+    state["track_reasons"].setdefault(id(track), [0] * 8)[idx] += 1
+    return decided_id
+
+def maybe_merge_measure(clip_seconds, state, stats):
+    """Run periodic Unknown cleanup during --measure and update card/decided stats."""
+    if clip_seconds - state["last_merge"] < MERGE_EVERY_SECONDS:
+        return
+    for keep_n, drop_n, sc in maybe_merge_unknowns(state["unknown"], state["clothes"], state["tracks"]):
+        stats["cards"].discard(drop_n)
+        stats["decided"] = [(r, keep_n if n == drop_n else n) for r, n in stats["decided"]]
+        stats["merges"].append((clip_seconds, keep_n, drop_n, sc))
+    state["last_merge"] = clip_seconds
+
+def record_all_gt_single(gt_people, detected_faces, face_tracks, decided_ids, stats):
+    """Record S14c outcome over all single-person GT faces, including missed/undecided."""
+    if gt_people is None or len(gt_people) != 1:
+        return
+    real_id = gt_people[0][0]
+    for face, track, dec_id in zip(detected_faces, face_tracks, decided_ids):
+        if dec_id is not None and match_box_to_gt(face, gt_people) == ("match", real_id):
+            stats["all_gt_single"].append((real_id, track["person_name"], track["is_known"], True))
+            return
+    stats["all_gt_single"].append((real_id, None, False, False))
+
+def evaluate_measure_frame(frame, gt_people, frame_index, detector, recognizer, state, stats):
+    """Run detection, tracking, and recognition on one frame and update S14a/c stats."""
+    t0 = time.perf_counter()
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    stats["detect_s"] += time.perf_counter() - t0
+    stats["frames"] += 1; stats["detections"] += len(detected_faces)
+    if gt_people is not None:
+        update_visits_for_frame(gt_people, frame_index / MEASURE_FPS, state["active_visits"], stats["visits"])
+        update_recall_buckets(gt_people, detected_faces, stats["recall"])
+    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, state["tracks"])
+    state["overlapping"] = set() if state["baseline"] else find_overlapping_tracks(state["tracks"], matched_indices)
+    fp_allowed = set() if state["baseline"] else select_fp_tracks(detected_faces, face_tracks, state["overlapping"])
+    dec_ids = [process_measure_face(frame, f, t, gt_people, frame_index, recognizer, state, fp_allowed, stats) for f, t in zip(detected_faces, face_tracks)]
+    record_all_gt_single(gt_people, detected_faces, face_tracks, dec_ids, stats)
+    if not state["baseline"]:
+        record_seen_together(state["tracks"], matched_indices)
+        maybe_merge_measure(frame_index / MEASURE_FPS, state, stats)
+    max_missed = max_missed_for(state["every_n"])
+    finalize_pruned_tracks(state["tracks"], matched_indices, state, stats, max_missed)
+    prune_missed_tracks(state["tracks"], matched_indices, max_missed)
+
+def update_visits_for_frame(gt_people, clip_seconds, active_visits, closed_visits):
+    """Start or extend one visit per GT person, closing any after a 1-second gap."""
+    for gt in gt_people:
+        real_id = gt[0]
+        visit = active_visits.get(real_id)
+        if visit is not None and (clip_seconds - visit["last_t"]) > VISIT_GAP_SECONDS:
+            closed_visits.append(visit)
+            visit = None
+        if visit is None:
+            active_visits[real_id] = {"real_id": real_id, "start_t": clip_seconds, "last_t": clip_seconds, "decision_t": None, "pred_name": None, "is_known": False, "ever_known": False}
+        else:
+            visit["last_t"] = clip_seconds
+
+def record_visit_decision(real_id, track, clip_seconds, active_visits):
+    """Record the first identity decision and any Known match on an active GT visit."""
+    visit = active_visits.get(real_id)
+    if visit is None:
+        return
+    if track["is_known"]:
+        visit["ever_known"] = True
+    if visit["decision_t"] is None:
+        visit["decision_t"] = clip_seconds
+        visit["pred_name"] = track["person_name"]
+        visit["is_known"] = track["is_known"]
+
+def record_detection_gt(face, gt_people, track, decided_id, clip_seconds, state, stats):
+    """Attribute one detection to its matched GT person, false box, or ambiguous."""
+    if gt_people is None:
+        return
+    status, real_id = match_box_to_gt(face, gt_people)
+    if status == "false":
+        stats["false_boxes"] += 1
+    elif status == "ambiguous":
+        stats["ambiguous_boxes"] += 1
+    else:
+        state["active_reals"].setdefault(id(track), set()).add(real_id)
+        stats["outcomes"].append((real_id, track["person_name"], track["is_known"], decided_id is not None))
+        if decided_id is not None:
+            stats["decided"].append((real_id, track["person_name"]))
+            record_visit_decision(real_id, track, clip_seconds, state["active_visits"])
+
+def measure_sequence_folder(folder, gt_map, frame_index, detector, recognizer, state, stats):
+    """Evaluate every Nth image frame inside one ChokePoint sequence folder."""
+    if not os.path.isdir(folder):
+        print(f"Error: ChokePoint sequence folder not found at '{folder}'.")
+        raise SystemExit(1)
+    for filename in sorted(os.listdir(folder)):
+        if not filename.lower().endswith((".jpg", ".jpeg", ".png")):
+            continue
+        frame_index += 1
+        stats["video_frames"] += 1
+        if (frame_index - 1) % state["every_n"] != 0:
+            continue
+        frame = cv2.imread(os.path.join(folder, filename))
+        if frame is not None:
+            gt_people = gt_map.get(os.path.splitext(filename)[0], []) if gt_map is not None else None
+            evaluate_measure_frame(frame, gt_people, frame_index, detector, recognizer, state, stats)
+    return frame_index
+
+def collect_measure_samples(sequence_folders, xml_dir, detector, recognizer, known_people, every_n, baseline=False):
+    """Run tracked matching over all ChokePoint frames for a clip and return S14a/c stats."""
+    state = {"known": known_people, "unknown": [], "clothes": [], "last_seen": {}, "tracks": [], "active_reals": {}, "track_meta": {}, "track_reasons": {}, "overlapping": set(), "active_visits": {}, "every_n": every_n, "last_merge": 0.0, "baseline": baseline}
+    xml_maps = [load_xml_groundtruth(os.path.join(xml_dir, f"{os.path.basename(folder)}.xml")) for folder in sequence_folders]
+    stats = init_measure_stats(all(m is not None for m in xml_maps))
+    frame_index = 0
+    for folder, gt_map in zip(sequence_folders, xml_maps):
+        frame_index = measure_sequence_folder(folder, gt_map, frame_index, detector, recognizer, state, stats)
+        stats["pass_cards"].append(len(stats["cards"]))
+    for track in state["tracks"]:
+        record_finished_track(track, state, stats)
+    stats["visits"].extend(state["active_visits"].values())
+    return stats
+
+def summarize_recall_and_boxes(stats):
+    """Print metrics (a) eye-distance recall, (b) false boxes/1k, and (c) good faces %."""
+    if stats["has_gt"]:
+        parts = [f"{k}: {v[0]}/{v[1]} ({100.0 * v[0] / v[1]:.1f}%)" if v[1] else f"{k}: 0/0" for k, v in stats["recall"].items()]
+        print("a. Detection recall: " + " | ".join(parts))
+        fp1k_an = stats["false_boxes"] * FALSE_BOXES_PER_FRAMES / max(stats["frames"], 1)
+        fp1k_vid = stats["false_boxes"] * FALSE_BOXES_PER_FRAMES / max(stats["video_frames"], 1)
+        print(f"b. False boxes: {fp1k_an:.1f} / 1k analysed | {fp1k_vid:.1f} / 1k video ({stats['false_boxes']} false, {stats['ambiguous_boxes']} ambiguous)")
+    else:
+        print("a-b. Detection recall & false boxes: N/A (no ground-truth XML for this sequence)")
+    good_pct = 100.0 * stats["good_faces"] / max(stats["detections"], 1)
+    usable_pct = 100.0 * stats["usable_faces"] / max(stats["detections"], 1)
+    print(f"c. Gates: strict={stats['good_faces']}/{stats['detections']} ({good_pct:.1f}%) | usable={stats['usable_faces']}/{stats['detections']} ({usable_pct:.1f}%)")
+
+def summarize_recognition_and_cards(stats, known_people):
+    """Print metrics (d) recognition breakdown and (e) cards/person and wrong merges."""
+    if not stats["has_gt"]:
+        print(f"d-e. Recognition & merges: N/A (no ground-truth XML; {len(stats['cards'])} cards; by pass={stats['pass_cards']}; merges={len(stats['merges'])})")
+        for t_s, kn, dn, sc in stats["merges"]:
+            print(f"   merge at {t_s:.1f}s: {dn} -> {kn} (score={sc:.2f})")
+        return
     enrolled = {name for _, name, _ in known_people}
-    known_total = sum(1 for real_id, _, _ in all_gt_outcomes if real_id in enrolled)
-    known_ok = sum(1 for real_id, name, _ in all_gt_outcomes if real_id in enrolled and name == real_id)
-    stranger_total = len(all_gt_outcomes) - known_total
-    stranger_fp = sum(1 for real_id, _, is_known in all_gt_outcomes if real_id not in enrolled and is_known)
-    known_pct = (100.0 * known_ok / known_total) if known_total else 0.0
-    print(f"Known recall: {known_ok}/{known_total} ({known_pct:.1f}%) | Stranger false positives: {stranger_fp}/{stranger_total}")
+    kf = [o for o in stats["outcomes"] if o[0] in enrolled]
+    sf = [o for o in stats["outcomes"] if o[0] not in enrolled]
+    ko = sum(1 for r, n, ik, dec in kf if dec and ik and n == r)
+    kw, ku = sum(1 for r, n, ik, dec in kf if dec and ik and n != r), sum(1 for r, _, ik, dec in kf if dec and not ik)
+    sk = sum(1 for _, _, ik, dec in sf if dec and ik)
+    print(f"d. Recognition (matched faces): Known ok={ko}/{len(kf)}, wrong name={kw}/{len(kf)}, called Unknown={ku}/{len(kf)} | Strangers called Known={sk}/{len(sf)}")
+    real_to_ids, id_to_reals = {}, {}
+    for real_id, assigned in stats["decided"]:
+        real_to_ids.setdefault(real_id, set()).add(assigned)
+        id_to_reals.setdefault(assigned, set()).add(real_id)
+    avg_cards = sum(len(v) for v in real_to_ids.values()) / max(len(real_to_ids), 1)
+    print(f"e. Cards per real person: {avg_cards:.2f} ({len(id_to_reals)} cards / {len(real_to_ids)} people) | Wrong merges: {sum(1 for v in id_to_reals.values() if len(v) > 1)}")
+
+def summarize_all_gt_single(all_gt_single, enrolled):
+    """Print S14c recognition breakdown over all single-person GT faces."""
+    kf = [row for row in all_gt_single if row[0] in enrolled]
+    sf = [row for row in all_gt_single if row[0] not in enrolled]
+    ok = sum(1 for r, n, ik, dec in kf if dec and ik and n == r)
+    wr = sum(1 for r, n, ik, dec in kf if dec and ik and n != r)
+    un = sum(1 for r, _, ik, dec in kf if dec and not ik)
+    nd = sum(1 for _, _, _, dec in kf if not dec)
+    sk = sum(1 for _, _, ik, dec in sf if dec and ik)
+    print(f"d2. All GT single faces Known ({len(kf)}): ok={ok} ({100.0 * ok / max(len(kf), 1):.1f}%), wrong={wr}, Unknown={un}, not on decided track={nd} | Strangers Known={sk}/{len(sf)}")
+
+def summarize_tracks(stats):
+    """Print metrics (f) mixed tracks and (g) split stuck tracks."""
+    total_tracks = len(stats["finished_tracks"])
+    stuck = sum(1 for _, dec in stats["finished_tracks"] if not dec)
+    if not stats["has_gt"]:
+        print("f. Mixed tracks: N/A (no ground-truth XML)")
+        print(f"g. Stuck tracks (never decided): {stuck}/{total_tracks} ({100.0 * stuck / max(total_tracks, 1):.1f}%)")
+        return
+    mixed = sum(1 for reals, _ in stats["finished_tracks"] if len(reals) > 1)
+    s_gt = sum(1 for r, dec in stats["finished_tracks"] if not dec and r)
+    n_gt = sum(1 for r, _ in stats["finished_tracks"] if r)
+    s_no = sum(1 for r, dec in stats["finished_tracks"] if not dec and not r)
+    print(f"f. Mixed tracks (>1 real person): {mixed}/{total_tracks}")
+    print(f"g. Stuck tracks: total={stuck}/{total_tracks} ({100.0 * stuck / max(total_tracks, 1):.1f}%) | GT={s_gt}/{n_gt} ({100.0 * s_gt / max(n_gt, 1):.1f}%) | non-GT={s_no}/{max(total_tracks - n_gt, 0)}")
+    for reals, hits, strict_n, bw, bsc, bnose, _ in stats["undecided_gt"]:
+        print(f"   undecided GT {reals}: hits={hits}, strict={strict_n}, best_w={bw:.0f}, best_score={bsc:.2f}, nose_offset={bnose:.2f}")
+    if stats["undecided_gt"]:
+        summarize_fail_reasons(stats)
+
+def summarize_fail_reasons(stats):
+    """Print per-frame strict-fingerprint gate failure table for undecided GT and decided strangers."""
+    hdr = "   Track                 | Total | <Score | <Px | >Nose | Ovlp | MaxFP | Vote | Dec/New | Added"
+    print("   Strict-fingerprint frame breakdown:")
+    print(hdr)
+    for reals, _, _, _, _, _, r in stats["undecided_gt"]:
+        print(f"   {str(reals):<21} | {sum(r):>5} | {r[0]:>6} | {r[1]:>3} | {r[2]:>5} | {r[3]:>4} | {r[4]:>5} | {r[5]:>4} | {r[6]:>7} | {r[7]:>5}")
+    dr = stats["decided_stranger_reasons"]
+    lbl = f"Decided strangers ({stats['decided_stranger_tracks']})"
+    print(f"   {lbl:<21} | {sum(dr):>5} | {dr[0]:>6} | {dr[1]:>3} | {dr[2]:>5} | {dr[3]:>4} | {dr[4]:>5} | {dr[5]:>4} | {dr[6]:>7} | {dr[7]:>5}")
+
+def summarize_speed(stats):
+    """Print metric (h) faces/frame, detect/fingerprint ms, video FPS, and CPU ms/s."""
+    frames = max(stats["frames"], 1)
+    det_ms = stats["detect_s"] * MS_PER_SECOND / frames
+    fp_ms = stats["fp_s"] * MS_PER_SECOND / frames
+    total_s = stats["detect_s"] + stats["fp_s"]
+    cpu_ms_per_sec = total_s * MS_PER_SECOND / max(stats["video_frames"] / MEASURE_FPS, 1e-6)
+    video_fps = stats["video_frames"] / total_s if total_s > 0 else 0.0
+    speedup = MS_PER_SECOND / max(cpu_ms_per_sec, 1e-6)
+    print(f"h. Speed: {stats['detections'] / frames:.2f} faces/frame | detect={det_ms:.1f} ms/frame | fingerprint={fp_ms:.1f} ms/frame | {video_fps:.1f} video FPS | CPU={cpu_ms_per_sec:.0f} ms/s ({speedup:.2f}x real-time)")
+
+def summarize_visits(stats, known_people):
+    """Print visit-level Known/stranger outcomes and median time to decision."""
+    if not stats["has_gt"]:
+        print("v. Visits: N/A (no ground-truth XML)")
+        return
+    enrolled = {name for _, name, _ in known_people}
+    kv = [v for v in stats["visits"] if v["real_id"] in enrolled]
+    sv = [v for v in stats["visits"] if v["real_id"] not in enrolled]
+    k_ok = sum(1 for v in kv if v["decision_t"] is not None and v["is_known"] and v["pred_name"] == v["real_id"])
+    k_wr = sum(1 for v in kv if v["decision_t"] is not None and v["is_known"] and v["pred_name"] != v["real_id"])
+    k_un = sum(1 for v in kv if v["decision_t"] is not None and not v["is_known"])
+    k_nd = sum(1 for v in kv if v["decision_t"] is None)
+    s_kn = sum(1 for v in sv if v["ever_known"])
+    s_un = sum(1 for v in sv if v["decision_t"] is not None and not v["ever_known"])
+    s_nd = sum(1 for v in sv if v["decision_t"] is None)
+    delays = sorted(v["decision_t"] - v["start_t"] for v in stats["visits"] if v["decision_t"] is not None)
+    med = delays[len(delays) // 2] if delays else 0.0
+    print(f"v. Known visits ({len(kv)}): ok={k_ok}, wrong={k_wr}, Unknown={k_un}, undecided={k_nd} | Stranger visits ({len(sv)}): called Known={s_kn}, Unknown={s_un}, undecided={s_nd} | median decision={med:.2f}s")
 
 def check_known_people_db(db_path):
     """Verify the main database holds exactly 15 Known people with no duplicate names."""
@@ -527,39 +1048,157 @@ def check_known_people_db(db_path):
     status = "PASS" if len(known_names) == EXPECTED_KNOWN_COUNT and len(set(known_names)) == EXPECTED_KNOWN_COUNT else "FAIL"
     print(f"Known DB check [{status}]: {len(known_names)} known row(s), {len(set(known_names))} unique name(s) (expected {EXPECTED_KNOWN_COUNT}).")
 
-def measure_one_mode(detector, recognizer, sequence_folders, groundtruth_by_frame, use_clothes):
+def print_measure_report(stats, known_people, every_n, baseline):
+    """Print the full --measure summary lines for one run."""
+    print(f"[{'BASELINE' if baseline else 'FINAL'}] Analysed {stats['frames']}/{stats['video_frames']} frame(s) (every {every_n}, max_missed={max_missed_for(every_n)}).")
+    summarize_recall_and_boxes(stats)
+    summarize_recognition_and_cards(stats, known_people)
+    if stats["has_gt"]:
+        summarize_all_gt_single(stats["all_gt_single"], {n for _, n, _ in known_people})
+    summarize_tracks(stats); summarize_speed(stats); summarize_visits(stats, known_people)
+
+def measure_one_mode(detector, recognizer, sequence_folders, every_n, baseline, confirm_n=None):
     """Run --measure in a clean temporary DB so data/app.db is never modified."""
-    global DB_PATH, FACES_FOLDER, FRAMES_FOLDER
-    print(f"\n=== Measuring with USE_CLOTHES = {use_clothes} ===")
-    temp_dir = tempfile.mkdtemp()
-    orig_paths = (DB_PATH, FACES_FOLDER, FRAMES_FOLDER)
+    global DB_PATH, FACES_FOLDER, FRAMES_FOLDER, CONFIRM_GOOD_FACES
+    orig_confirm, orig_paths, temp_dir = CONFIRM_GOOD_FACES, (DB_PATH, FACES_FOLDER, FRAMES_FOLDER), tempfile.mkdtemp()
+    if confirm_n is not None:
+        CONFIRM_GOOD_FACES = confirm_n
     try:
         DB_PATH, FACES_FOLDER, FRAMES_FOLDER = os.path.join(temp_dir, "measure.db"), os.path.join(temp_dir, "faces"), os.path.join(temp_dir, "frames")
-        ensure_data_folders()
-        db.init_db(DB_PATH)
+        ensure_data_folders(); db.init_db(DB_PATH)
         known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
-        decided, outcomes = collect_measure_samples(sequence_folders, groundtruth_by_frame, detector, recognizer, known_people, use_clothes)
+        stats = collect_measure_samples(sequence_folders, GROUNDTRUTH_XML_DIR, detector, recognizer, known_people, every_n, baseline)
     finally:
         DB_PATH, FACES_FOLDER, FRAMES_FOLDER = orig_paths
+        CONFIRM_GOOD_FACES = orig_confirm
         shutil.rmtree(temp_dir)
-    print(f"Evaluated {len(outcomes)} single-person ground-truth face(s) ({len(decided)} decided).")
-    summarize_known_recall(outcomes, known_people)
-    summarize_cosine_scores(decided)
-    summarize_identity_cards(decided)
+    print_measure_report(stats, known_people, every_n, baseline)
 
-def run_measure(clip_name=None):
-    """Run --measure on the chosen CLIP_FILE (or command-line clip name) with frozen constants."""
+def run_measure(clip_name=None, every_n=None, baseline=False, confirm_n=None):
+    """Run --measure on the chosen CLIP_FILE (or --clip name) with frozen constants."""
     target_clip = clip_name or CLIP_FILE
     if target_clip not in CLIP_SEQUENCES:
         print(f"Error: no ChokePoint sequence mapping for '{target_clip}' in CLIP_SEQUENCES.")
         raise SystemExit(1)
-    groundtruth_folder, sequence_folders = CLIP_SEQUENCES[target_clip]
-    print(f"Clip selected: {target_clip}")
+    print(f"Clip selected: {target_clip}" + (f" (confirm={confirm_n})" if confirm_n else ""))
     check_known_people_db(DB_PATH)
     detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
-    groundtruth_by_frame = load_groundtruth_single_faces(groundtruth_folder)
-    measure_one_mode(detector, recognizer, sequence_folders, groundtruth_by_frame, USE_CLOTHES)
+    eff_n = 1 if baseline and every_n is None else (every_n or ANALYSE_EVERY_N_FRAMES)
+    measure_one_mode(detector, recognizer, CLIP_SEQUENCES[target_clip], eff_n, baseline, confirm_n)
 
+def parse_measure_args(argv):
+    """Return (clip_name, every_n, baseline, confirm_n) from CLI flags."""
+    clip = argv[argv.index("--clip") + 1] if "--clip" in argv and len(argv) > argv.index("--clip") + 1 else None
+    if clip is None and "--measure" in argv:
+        idx = argv.index("--measure")
+        if len(argv) > idx + 1 and not argv[idx + 1].startswith("--"):
+            clip = argv[idx + 1]
+    every_n = int(argv[argv.index("--every") + 1]) if "--every" in argv and len(argv) > argv.index("--every") + 1 else None
+    confirm_n = int(argv[argv.index("--confirm") + 1]) if "--confirm" in argv and len(argv) > argv.index("--confirm") + 1 else None
+    return clip, every_n, ("--baseline" in argv), confirm_n
+
+def build_crop_grid(crops, title):
+    """Arrange up to REVIEW_MAX_CROPS square face thumbnails under a title banner."""
+    rows = max(1, (len(crops) + REVIEW_GRID_COLS - 1) // REVIEW_GRID_COLS)
+    canvas = np.zeros((REVIEW_HEADER_HEIGHT + rows * REVIEW_CROP_SIZE, REVIEW_GRID_COLS * REVIEW_CROP_SIZE, 3), dtype=np.uint8)
+    cv2.putText(canvas, title, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+    for idx, crop in enumerate(crops[:REVIEW_MAX_CROPS]):
+        r, c = divmod(idx, REVIEW_GRID_COLS)
+        y0, x0 = REVIEW_HEADER_HEIGHT + r * REVIEW_CROP_SIZE, c * REVIEW_CROP_SIZE
+        canvas[y0:y0 + REVIEW_CROP_SIZE, x0:x0 + REVIEW_CROP_SIZE] = cv2.resize(crop, (REVIEW_CROP_SIZE, REVIEW_CROP_SIZE))
+    return canvas
+
+def save_review_outputs(review_dir, cards_info, crops_by_id, visits_by_id, merges):
+    """Write Unknown/Known crop grids, merges.txt, and merges/ images inside review_dir."""
+    merges_dir = os.path.join(review_dir, "merges")
+    os.makedirs(review_dir, exist_ok=True)
+    os.makedirs(merges_dir, exist_ok=True)
+    for pid, (name, kind) in cards_info.items():
+        if pid in crops_by_id:
+            img = build_crop_grid(crops_by_id[pid], f"{name} ({visits_by_id.get(pid, 1)} visits)")
+            cv2.imwrite(os.path.join(review_dir, f"{kind}_{name.replace(' ', '_')}.jpg"), img)
+    with open(os.path.join(review_dir, "merges.txt"), "w", encoding="utf-8") as f:
+        for idx, (t_sec, keep_n, drop_n, sc, pair_img) in enumerate(merges, start=1):
+            f.write(f"{t_sec:.1f}s | {drop_n} -> {keep_n} | score={sc:.2f} | seen_together=False\n")
+            cv2.imwrite(os.path.join(merges_dir, f"merge_{idx}_{keep_n.replace(' ', '_')}_{drop_n.replace(' ', '_')}.jpg"), pair_img)
+
+def collect_review_crop(frame, face, pid, clip_s, crops_by_id, visits_by_id, last_visit_s):
+    """Save a face crop and increment visit count when absent > VISIT_GAP_SECONDS."""
+    x, y, w, h = max(0, int(face[0])), max(0, int(face[1])), int(face[2]), int(face[3])
+    crop = frame[y:y + h, x:x + w]
+    if pid not in last_visit_s or (clip_s - last_visit_s[pid]) > VISIT_GAP_SECONDS:
+        visits_by_id[pid] = visits_by_id.get(pid, 0) + 1
+        if crop.size > 0 and len(crops_by_id.setdefault(pid, [])) < REVIEW_MAX_CROPS:
+            crops_by_id[pid].append(crop.copy())
+    last_visit_s[pid] = clip_s
+
+def run_review(clip_name=None, confirm_n=None):
+    """Run current pipeline on clip_name and write visual review grids to data/review/."""
+    global DB_PATH, FACES_FOLDER, FRAMES_FOLDER, CONFIRM_GOOD_FACES
+    target = clip_name or CLIP_FILE
+    if target not in CLIP_SEQUENCES:
+        raise SystemExit(f"Error: no ChokePoint sequence mapping for '{target}'.")
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    orig_c, orig_p, temp_dir = CONFIRM_GOOD_FACES, (DB_PATH, FACES_FOLDER, FRAMES_FOLDER), tempfile.mkdtemp()
+    if confirm_n is not None:
+        CONFIRM_GOOD_FACES = confirm_n
+    out_dir = os.path.join(REVIEW_FOLDER, f"confirm_{confirm_n}") if confirm_n is not None else REVIEW_FOLDER
+    DB_PATH, FACES_FOLDER, FRAMES_FOLDER = os.path.join(temp_dir, "rev.db"), os.path.join(temp_dir, "f"), os.path.join(temp_dir, "fr")
+    try:
+        ensure_data_folders(); db.init_db(DB_PATH)
+        run_review_loop(CLIP_SEQUENCES[target], detector, recognizer, sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer), out_dir)
+    finally:
+        DB_PATH, FACES_FOLDER, FRAMES_FOLDER = orig_p; CONFIRM_GOOD_FACES = orig_c; shutil.rmtree(temp_dir)
+
+def run_review_loop(folders, detector, recognizer, known, out_dir=REVIEW_FOLDER):
+    """Execute detection/tracking over folders and save review grids to out_dir."""
+    unknown, clothes, last_seen, tracks = [], [], {}, []
+    crops_by_id, visits_by_id, last_v, cards, strict_at_confirm, merges, last_m, f_idx = {}, {}, {}, {}, {}, [], 0.0, 0
+    for folder in folders:
+        for fn in sorted(os.listdir(folder)):
+            if not fn.lower().endswith((".jpg", ".jpeg", ".png")): continue
+            f_idx += 1
+            if (f_idx - 1) % ANALYSE_EVERY_N_FRAMES != 0: continue
+            frame = cv2.imread(os.path.join(folder, fn))
+            if frame is None: continue
+            step_review_frame(frame, f_idx / MEASURE_FPS, detector, recognizer, known, unknown, clothes, last_seen, tracks, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm)
+            last_m = run_review_merges(f_idx / MEASURE_FPS, last_m, unknown, clothes, tracks, crops_by_id, visits_by_id, cards, merges)
+    save_review_outputs(out_dir, cards, crops_by_id, visits_by_id, merges)
+    unk = [(pid, n) for pid, (n, k) in cards.items() if k == "unknown"]
+    print(f"Confirm={CONFIRM_GOOD_FACES}: {len(cards)} total cards ({len(unk)} Unknown), {len(merges)} merge(s) -> {out_dir}/")
+    for pid, name in sorted(unk, key=lambda x: x[1]):
+        print(f"   {name}: confirmed with {strict_at_confirm.get(pid, 0)} strict faces ({visits_by_id.get(pid, 1)} visits)")
+
+def step_review_frame(frame, clip_s, detector, recognizer, known, unknown, clothes, last_seen, tracks, crops_by_id, visits_by_id, last_v, cards, strict_at_confirm):
+    """Process one analysed frame for --review and collect crops from decided tracks."""
+    det = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    ft, mi = match_faces_to_tracks(det, tracks)
+    fp_ok = select_fp_tracks(det, ft, find_overlapping_tracks(tracks, mi))
+    for face, tr in zip(det, ft):
+        if tr["hits"] < TRACK_MIN_HITS: continue
+        did, _, _ = process_tracked_face(frame, face, tr, recognizer, known, unknown, clothes, last_seen, clip_s, USE_CLOTHES, id(tr) not in fp_ok)
+        if did is not None:
+            if did not in cards and not tr["is_known"]:
+                strict_at_confirm[did] = len(tr["strict_votes"])
+            cards[did] = (tr["person_name"], "known" if tr["is_known"] else "unknown")
+            collect_review_crop(frame, face, did, clip_s, crops_by_id, visits_by_id, last_v)
+    record_seen_together(tracks, mi)
+    prune_missed_tracks(tracks, mi, max_missed_for(ANALYSE_EVERY_N_FRAMES))
+
+def run_review_merges(clip_s, last_m, unknown, clothes, tracks, crops_by_id, visits_by_id, cards, merges):
+    """Run periodic Unknown merges during --review and capture side-by-side images."""
+    if clip_s - last_m < MERGE_EVERY_SECONDS:
+        return last_m
+    id_by_name = {name: pid for pid, (name, _) in cards.items()}
+    for keep_n, drop_n, sc in maybe_merge_unknowns(unknown, clothes, tracks):
+        kid, did = id_by_name.get(keep_n), id_by_name.get(drop_n)
+        if kid in crops_by_id and did in crops_by_id:
+            pair = np.hstack([build_crop_grid(crops_by_id[kid], f"{keep_n} (s={sc:.2f})"), build_crop_grid(crops_by_id[did], f"{drop_n} (seen=No)")])
+            merges.append((clip_s, keep_n, drop_n, sc, pair))
+            crops_by_id[kid] = (crops_by_id[kid] + crops_by_id.pop(did))[:REVIEW_MAX_CROPS]
+            visits_by_id[kid] = visits_by_id.get(kid, 0) + visits_by_id.pop(did, 0)
+            cards.pop(did, None)
+    return clip_s
 def update_latest_jpeg(frame):
     """Encode frame as JPEG bytes for the /live web stream."""
     global latest_jpeg_bytes
@@ -571,7 +1210,7 @@ def update_latest_jpeg(frame):
 
 def read_frames_loop(capture, is_rtsp):
     """Continuously drain the camera/RTSP buffer so frames never pixelate or lag."""
-    global latest_raw_frame, stream_ended
+    global latest_raw_frame, latest_raw_time, stream_ended
     while True:
         read_ok, frame = capture.read()
         if not read_ok:
@@ -582,12 +1221,14 @@ def read_frames_loop(capture, is_rtsp):
             capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
             continue
         with raw_frame_lock:
-            latest_raw_frame = frame
+            latest_raw_frame, latest_raw_time = frame, time.time()
 
 def next_raw_frame():
-    """Return a copy of the latest captured frame, or None if not ready yet."""
+    """Return (frame_copy, read_time, newest_read_time) or (None, 0.0, 0.0)."""
     with raw_frame_lock:
-        return None if latest_raw_frame is None else latest_raw_frame.copy()
+        if latest_raw_frame is None:
+            return None, 0.0, 0.0
+        return latest_raw_frame.copy(), latest_raw_time, latest_raw_time
 
 def report_fps(fps_frame_count, window_start_time, frames_per_second):
     """Update and print frames per second once per FPS_REPORT_SECONDS window."""
@@ -620,18 +1261,42 @@ def run_video_thread(source):
     except Exception:
         traceback.print_exc()
 
+def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks):
+    """Trigger Unknown gallery cleanup once every MERGE_EVERY_SECONDS."""
+    if clip_seconds - last_merge >= MERGE_EVERY_SECONDS:
+        maybe_merge_unknowns(unknown_people, unknown_clothes, tracks)
+        return clip_seconds
+    return last_merge
+
+def maybe_print_health(start_t, last_h, h_count, frame_t, tracks):
+    """Print live-run health every STATS_EVERY_SECONDS and return (last_h, h_count)."""
+    now = time.time()
+    if now - last_h < STATS_EVERY_SECONDS:
+        return last_h, h_count
+    with raw_frame_lock:
+        newest_t = latest_raw_time
+    lag = max(0.0, newest_t - frame_t)
+    cards = len(db.list_people(DB_PATH))
+    print(f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={h_count / (now - last_h):.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}")
+    return now, 0
+
 def video_loop(source):
     """Run face recognition in the background and update the latest JPEG frame."""
     detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source)
     stream_start, last_seen, unknown_seen, tracks = time.time(), {}, {}, []
-    fps_count, window_start, fps = 0, time.time(), 0.0
+    fps_count, window_start, fps, raw_count, last_merge, last_h, h_count = 0, time.time(), 0.0, 0, 0.0, time.time(), 0
     while not stream_ended:
-        frame = next_raw_frame()
+        frame, frame_t, _ = next_raw_frame()
         if frame is None:
-            time.sleep(READ_WAIT_SECONDS)
-            continue
+            time.sleep(READ_WAIT_SECONDS); continue
+        raw_count += 1
         clip_seconds = (time.time() - stream_start) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start)
-        handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds)
+        if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
+            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds)
+            last_merge = run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks)
+            last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
+        else:
+            draw_cached_tracks(frame, tracks)
         fps_count, window_start, fps = report_fps(fps_count + 1, window_start, fps)
         draw_fps(frame, fps)
         update_latest_jpeg(frame)
@@ -686,8 +1351,10 @@ if __name__ == "__main__":
         ensure_data_folders()
         print("Cleared data/ and reset the database. known/ was kept.")
     elif "--measure" in sys.argv:
-        idx = sys.argv.index("--measure")
-        run_measure(sys.argv[idx + 1] if len(sys.argv) > idx + 1 else None)
+        run_measure(*parse_measure_args(sys.argv))
+    elif "--review" in sys.argv:
+        clip, _, _, confirm_n = parse_measure_args(sys.argv)
+        run_review(clip, confirm_n)
     else:
         db.init_db(DB_PATH)
         ensure_data_folders()
