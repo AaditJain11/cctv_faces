@@ -14,6 +14,9 @@
     h1, h2, h3 {
       margin: 0 0 12px 0;
     }
+    .hidden {
+      display: none !important;
+    }
     .layout {
       display: grid;
       grid-template-columns: 1.2fr 1fr;
@@ -53,11 +56,60 @@
     button:hover {
       background: #1d4ed8;
     }
+    .drop-zone {
+      border: 2px dashed #4b5563;
+      border-radius: 8px;
+      padding: 18px;
+      text-align: center;
+      background: #111827;
+      margin-bottom: 12px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .drop-zone.dragover {
+      border-color: #3b82f6;
+      background: #1e293b;
+    }
+    .progress-wrap {
+      margin-top: 10px;
+      background: #374151;
+      border-radius: 6px;
+      overflow: hidden;
+      height: 10px;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #2563eb;
+      transition: width 0.2s;
+    }
+    .status-line {
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      background: #111827;
+      font-size: 14px;
+    }
+    .error-text {
+      color: #f87171;
+      margin-top: 8px;
+      font-size: 13px;
+    }
+    .filter-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .filter-btn {
+      background: #374151;
+    }
+    .filter-btn.active {
+      background: #2563eb;
+    }
     .gallery-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
       gap: 10px;
-      max-height: 420px;
+      max-height: 460px;
       overflow-y: auto;
     }
     .person-card {
@@ -88,6 +140,45 @@
     .person-count {
       font-size: 12px;
       color: #9ca3af;
+      margin-top: 2px;
+    }
+    .tag {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: bold;
+    }
+    .tag.known {
+      background: #14532d;
+      color: #86efac;
+    }
+    .tag.unknown {
+      background: #7f1d1d;
+      color: #fca5a5;
+    }
+    .clothes-wrap {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid #374151;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 11px;
+      color: #9ca3af;
+    }
+    .clothes-wrap img {
+      width: 36px;
+      height: 36px;
+      object-fit: cover;
+      border-radius: 4px;
+    }
+    .empty-msg {
+      color: #9ca3af;
+      font-size: 14px;
+      padding: 12px 0;
     }
     #appearancesPanel {
       margin-top: 16px;
@@ -106,10 +197,34 @@
   <h1>CCTV Face Prototype</h1>
   <div class="layout">
     <div class="panel">
-      <h2>Live Camera</h2>
-      <img id="liveStream" src="/live" alt="Live CCTV stream">
-      <h3 style="margin-top: 16px;">Clip Playback</h3>
-      <video id="clipPlayer" controls preload="metadata" src="/clip"></video>
+      <div id="liveSection">
+        <h2>Live Camera</h2>
+        <img id="liveStream" alt="Live CCTV stream">
+      </div>
+
+      <div id="uploadSection" class="hidden">
+        <h2>Upload Video</h2>
+        <div id="dropZone" class="drop-zone">
+          <div>Drag and drop a video here, or</div>
+          <div style="margin-top: 10px;">
+            <button id="chooseVideoBtn" type="button">Choose video</button>
+          </div>
+          <input id="videoInput" type="file" accept=".mp4,.avi,.mov,.mkv,.webm,.m4v,video/*" class="hidden">
+          <div id="uploadProgressWrap" class="progress-wrap hidden">
+            <div id="uploadProgressBar" class="progress-bar"></div>
+          </div>
+          <div id="uploadError" class="error-text hidden"></div>
+        </div>
+        <div id="uploadStatusLine" class="status-line">
+          <div id="uploadStatusText">Upload a video to get started</div>
+          <div id="analyseProgressWrap" class="progress-wrap hidden">
+            <div id="analyseProgressBar" class="progress-bar"></div>
+          </div>
+        </div>
+      </div>
+
+      <h3 id="clipHeading" style="margin-top: 16px;">Clip Playback</h3>
+      <video id="clipPlayer" controls preload="metadata"></video>
       <div class="controls">
         <button onclick="captureFrame()">Capture</button>
         <button onclick="copyFrame()">Copy</button>
@@ -121,6 +236,11 @@
 
     <div class="panel">
       <h2>Gallery</h2>
+      <div id="filterRow" class="filter-row hidden">
+        <button class="filter-btn active" data-filter="all" onclick="setFilter('all')">All</button>
+        <button class="filter-btn" data-filter="known" onclick="setFilter('known')">Known</button>
+        <button class="filter-btn" data-filter="unknown" onclick="setFilter('unknown')">Unknown</button>
+      </div>
       <div id="gallery" class="gallery-grid"></div>
       <div id="appearancesPanel"></div>
     </div>
@@ -128,47 +248,260 @@
 
   <script>
     const JUMP_BACK_SECONDS = 3;
+    let currentMode = "live";
+    let currentFilter = "all";
+    let latestPeople = [];
+    let latestStatus = { state: "idle", progress: 0, display_name: "", duration: 0, error: "" };
+    let clipVersion = 0;
+    let clipLoadedForDone = false;
+    let isUploading = false;
 
-    async function refreshGallery() {
-      const response = await fetch("/api/people");
-      const people = await response.json();
-      const gallery = document.getElementById("gallery");
-      gallery.innerHTML = "";
+    function formatTime(seconds) {
+      const total = Math.max(0, Math.floor(seconds));
+      const mins = String(Math.floor(total / 60)).padStart(2, "0");
+      const secs = String(total % 60).padStart(2, "0");
+      return mins + ":" + secs;
+    }
 
-      for (const person of people) {
-        const card = document.createElement("div");
-        card.className = "person-card " + person.kind;
-        card.onclick = function () { loadAppearances(person.id); };
+    function setFilter(filterName) {
+      currentFilter = filterName;
+      document.querySelectorAll(".filter-btn").forEach(function (btn) {
+        btn.classList.toggle("active", btn.dataset.filter === filterName);
+      });
+      renderGallery();
+    }
 
-        const img = document.createElement("img");
-        if (person.crop_path) { img.src = "/image/" + person.crop_path; }
-        img.alt = person.name;
+    function clearPageForNewUpload() {
+      latestPeople = [];
+      clipVersion += 1;
+      clipLoadedForDone = false;
+      document.getElementById("gallery").innerHTML = "";
+      document.getElementById("appearancesPanel").innerHTML = "";
+      document.getElementById("captureCanvas").style.display = "none";
+      document.getElementById("uploadError").classList.add("hidden");
+      document.getElementById("uploadError").textContent = "";
+      document.getElementById("statusText").textContent =
+        currentMode === "upload" ? "Click a person in the gallery to see visits." : "Click a person in the gallery to see appearances.";
+      const player = document.getElementById("clipPlayer");
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+    }
 
-        const nameDiv = document.createElement("div");
-        nameDiv.className = "person-name";
-        nameDiv.textContent = person.name;
+    function showUploadError(message) {
+      const err = document.getElementById("uploadError");
+      err.textContent = message;
+      err.classList.remove("hidden");
+    }
 
-        const countDiv = document.createElement("div");
-        countDiv.className = "person-count";
-        countDiv.textContent = person.appearances + " appearance(s)";
+    function uploadVideoFile(file) {
+      if (!file) return;
+      isUploading = true;
+      clearPageForNewUpload();
+      const wrap = document.getElementById("uploadProgressWrap");
+      const bar = document.getElementById("uploadProgressBar");
+      wrap.classList.remove("hidden");
+      bar.style.width = "0%";
 
-        card.appendChild(img);
-        card.appendChild(nameDiv);
-        card.appendChild(countDiv);
-        gallery.appendChild(card);
+      const form = new FormData();
+      form.append("video", file);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/upload");
+      xhr.upload.onprogress = function (evt) {
+        if (evt.lengthComputable) {
+          bar.style.width = Math.round((evt.loaded / evt.total) * 100) + "%";
+        }
+      };
+      xhr.onload = function () {
+        isUploading = false;
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+          bar.style.width = "100%";
+          pollStatus();
+          refreshGallery();
+        } else {
+          wrap.classList.add("hidden");
+          showUploadError(data.error || ("Upload failed (HTTP " + xhr.status + ")."));
+        }
+      };
+      xhr.onerror = function () {
+        isUploading = false;
+        wrap.classList.add("hidden");
+        showUploadError("Network error while uploading video.");
+      };
+      xhr.send(form);
+    }
+
+    function setupUploadControls() {
+      const btn = document.getElementById("chooseVideoBtn");
+      const input = document.getElementById("videoInput");
+      const dropZone = document.getElementById("dropZone");
+      btn.onclick = function () { input.click(); };
+      input.onchange = function () {
+        if (input.files && input.files[0]) {
+          uploadVideoFile(input.files[0]);
+          input.value = "";
+        }
+      };
+      dropZone.ondragover = function (evt) {
+        evt.preventDefault();
+        dropZone.classList.add("dragover");
+      };
+      dropZone.ondragleave = function () {
+        dropZone.classList.remove("dragover");
+      };
+      dropZone.ondrop = function (evt) {
+        evt.preventDefault();
+        dropZone.classList.remove("dragover");
+        if (evt.dataTransfer && evt.dataTransfer.files && evt.dataTransfer.files[0]) {
+          uploadVideoFile(evt.dataTransfer.files[0]);
+        }
+      };
+    }
+
+    function renderStatus(status) {
+      latestStatus = status;
+      const textEl = document.getElementById("uploadStatusText");
+      const wrap = document.getElementById("analyseProgressWrap");
+      const bar = document.getElementById("analyseProgressBar");
+      textEl.classList.remove("error-text");
+
+      if (status.state === "idle") {
+        textEl.textContent = "Upload a video to get started";
+        wrap.classList.add("hidden");
+      } else if (status.state === "converting") {
+        textEl.textContent = "Converting " + (status.display_name || "video") + "...";
+        wrap.classList.add("hidden");
+      } else if (status.state === "analysing") {
+        const pct = Math.round((status.progress || 0) * 100);
+        textEl.textContent = "Analysing " + (status.display_name || "video") + "... " + pct + "%";
+        wrap.classList.remove("hidden");
+        bar.style.width = pct + "%";
+      } else if (status.state === "done") {
+        const dur = status.duration ? " (" + formatTime(status.duration) + ")" : "";
+        textEl.textContent = "Done: " + (status.display_name || "video") + dur;
+        wrap.classList.remove("hidden");
+        bar.style.width = "100%";
+        if (!clipLoadedForDone) {
+          clipLoadedForDone = true;
+          const player = document.getElementById("clipPlayer");
+          if (!player.getAttribute("src")) {
+            player.src = "/clip?v=" + clipVersion;
+            player.load();
+          }
+        }
+      } else if (status.state === "failed") {
+        textEl.textContent = "Failed: " + (status.error || "Unknown error.");
+        textEl.classList.add("error-text");
+        wrap.classList.add("hidden");
       }
     }
 
+    async function pollStatus() {
+      const seq = clipVersion;
+      const response = await fetch("/api/status", { cache: "no-store" });
+      const status = await response.json();
+      if (isUploading || seq !== clipVersion) return;
+      renderStatus(status);
+      renderGallery();
+    }
+
+    function buildPersonCard(person) {
+      const card = document.createElement("div");
+      card.className = "person-card " + person.kind;
+      card.onclick = function () { loadAppearances(person.id); };
+
+      const img = document.createElement("img");
+      if (person.crop_path) { img.src = "/image/" + person.crop_path; }
+      img.alt = person.name;
+
+      const nameDiv = document.createElement("div");
+      nameDiv.className = "person-name";
+      nameDiv.textContent = person.name;
+
+      const countDiv = document.createElement("div");
+      countDiv.className = "person-count";
+      if (currentMode === "upload") {
+        countDiv.textContent = person.appearances + (person.appearances === 1 ? " visit" : " visits");
+      } else {
+        countDiv.textContent = person.appearances + " appearance(s)";
+      }
+
+      card.appendChild(img);
+      card.appendChild(nameDiv);
+      card.appendChild(countDiv);
+
+      if (currentMode === "upload") {
+        const tag = document.createElement("span");
+        tag.className = "tag " + person.kind;
+        tag.textContent = person.kind === "known" ? "Known" : "Unknown";
+        card.appendChild(tag);
+
+        if (person.kind === "unknown" && person.clothes_crop_path) {
+          const clothesWrap = document.createElement("div");
+          clothesWrap.className = "clothes-wrap";
+          const cImg = document.createElement("img");
+          cImg.src = "/image/" + person.clothes_crop_path;
+          cImg.alt = "clothes";
+          const cLabel = document.createElement("span");
+          cLabel.textContent = "clothes";
+          clothesWrap.appendChild(cImg);
+          clothesWrap.appendChild(cLabel);
+          card.appendChild(clothesWrap);
+        }
+      }
+      return card;
+    }
+
+    function renderGallery() {
+      const gallery = document.getElementById("gallery");
+      gallery.innerHTML = "";
+      const visible = currentMode === "upload" && currentFilter !== "all"
+        ? latestPeople.filter(function (p) { return p.kind === currentFilter; })
+        : latestPeople;
+
+      if (currentMode === "upload" && visible.length === 0) {
+        const msg = document.createElement("div");
+        msg.className = "empty-msg";
+        if (latestStatus.state === "idle" || latestStatus.state === "failed") {
+          msg.textContent = "Upload a video to get started";
+        } else if (latestStatus.state === "done" && latestPeople.length === 0) {
+          msg.textContent = "No people found";
+        } else if (latestPeople.length > 0) {
+          msg.textContent = "No " + currentFilter + " people found";
+        } else {
+          msg.textContent = "Analysing video...";
+        }
+        gallery.appendChild(msg);
+        return;
+      }
+
+      for (const person of visible) {
+        gallery.appendChild(buildPersonCard(person));
+      }
+    }
+
+    async function refreshGallery() {
+      const seq = clipVersion;
+      const response = await fetch("/api/people", { cache: "no-store" });
+      const people = await response.json();
+      if (isUploading || seq !== clipVersion) return;
+      latestPeople = people;
+      renderGallery();
+    }
+
     async function loadAppearances(personId) {
-      const response = await fetch("/api/people/" + personId);
+      const response = await fetch("/api/people/" + personId, { cache: "no-store" });
       const data = await response.json();
       const panel = document.getElementById("appearancesPanel");
-      panel.innerHTML = "<h3>" + data.name + " appearances</h3>";
+      const heading = currentMode === "upload" ? " visits" : " appearances";
+      panel.innerHTML = "<h3>" + data.name + heading + "</h3>";
 
       for (const item of data.appearances) {
         const btn = document.createElement("button");
         btn.className = "appearance-btn";
-        btn.textContent = item.clip_seconds.toFixed(1) + "s";
+        btn.textContent = currentMode === "upload" ? formatTime(item.clip_seconds) : (item.clip_seconds.toFixed(1) + "s");
         btn.onclick = function () { jumpTo(item.clip_seconds); };
         panel.appendChild(btn);
       }
@@ -177,9 +510,15 @@
     function jumpTo(clipSeconds) {
       const player = document.getElementById("clipPlayer");
       const targetTime = Math.max(0, clipSeconds - JUMP_BACK_SECONDS);
+      const timeLabel = currentMode === "upload" ? formatTime(targetTime) : (targetTime.toFixed(1) + "s");
+      const rawLabel = currentMode === "upload" ? formatTime(clipSeconds) : (clipSeconds.toFixed(1) + "s");
       document.getElementById("statusText").textContent =
-        "Jumped to " + targetTime.toFixed(1) + "s (3s before " + clipSeconds.toFixed(1) + "s).";
+        "Jumped to " + timeLabel + " (3s before " + rawLabel + ").";
 
+      const expectedSrc = currentMode === "upload" ? ("/clip?v=" + clipVersion) : "/clip";
+      if (!player.getAttribute("src")) {
+        player.src = expectedSrc;
+      }
       if (player.readyState >= 1) {
         player.currentTime = targetTime;
         player.play();
@@ -225,8 +564,34 @@
       document.getElementById("statusText").textContent = "Downloaded capture.png.";
     }
 
-    refreshGallery();
-    setInterval(refreshGallery, 2000);
+    async function initPage() {
+      try {
+        const res = await fetch("/api/mode", { cache: "no-store" });
+        const data = await res.json();
+        currentMode = data.mode || "live";
+      } catch (e) {
+        currentMode = "live";
+      }
+
+      if (currentMode === "upload") {
+        document.getElementById("liveSection").classList.add("hidden");
+        document.getElementById("uploadSection").classList.remove("hidden");
+        document.getElementById("filterRow").classList.remove("hidden");
+        document.getElementById("statusText").textContent = "Click a person in the gallery to see visits.";
+        setupUploadControls();
+        await pollStatus();
+        await refreshGallery();
+        setInterval(pollStatus, 1000);
+        setInterval(refreshGallery, 2000);
+      } else {
+        document.getElementById("liveStream").src = "/live";
+        document.getElementById("clipPlayer").src = "/clip";
+        await refreshGallery();
+        setInterval(refreshGallery, 2000);
+      }
+    }
+
+    initPage();
   </script>
 </body>
 </html>
