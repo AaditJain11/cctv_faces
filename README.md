@@ -100,7 +100,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | | `KNOWN_FOLDER`, `DATA_FOLDER` | `"known"`, `"data"` | Enrolment photos folder and runtime output folder |
 | | `DB_PATH`, `FACES_FOLDER`, `FRAMES_FOLDER` | `data/app.db`, `data/faces`, `data/frames` | SQLite DB path and saved crop/frame directories |
 | | `DEFAULT_CLIP_FPS`, `MIN_CLIP_DURATION_SECONDS` | `30.0`, `1.0` | Fallback FPS and minimum loop duration for RTSP wrap |
-| | `FPS_REPORT_SECONDS`, `READ_WAIT_SECONDS` | `1.0`, `0.005` | Console FPS print interval and idle wait when no frame is ready |
+| | `FPS_REPORT_SECONDS`, `STATS_EVERY_SECONDS`, `READ_WAIT_SECONDS` | `1.0`, `60`, `0.005` | Console FPS interval, `[HEALTH]` print interval, and idle wait |
 | **Faces** | `DETECTOR_MODEL_PATH`, `RECOGNIZER_MODEL_PATH` | `models/*.onnx` | File paths to YuNet and SFace ONNX models |
 | | `DETECT_SCORE`, `MIN_FACE_PIXELS` | `0.85`, `40` | Minimum YuNet score and box width/height to track a face |
 | | `GOOD_DETECT_SCORE`, `GOOD_FACE_PIXELS`, `GOOD_NOSE_OFFSET_RATIO` | `0.9`, `60`, `0.25` | Strict gate required for Unknown cards and saved fingerprints |
@@ -190,9 +190,25 @@ Faces in the first part of every visit, and faces that fail the quality gates, c
 * **`test2.mp4` undecided strangers (`confirm=5`)**: `0018` (`16` hits, `3` strict, `137 px`, `0.92` score, `0.03` nose offset), `0029` (`18` hits, `2` strict, `181 px`, `0.92`, `0.32`), and `0026` (`4` hits, `2` strict, `120 px`, `0.92`, `0.02`). Per-frame checks showed `0` drops from `OVERLAP_SKIP_IOU` or `MAX_FINGERPRINTS_PER_FRAME`; `0018`/`0029` were held back by detector score, pixel size, and pose, while `0026` only appeared for 4 analysed frames (`1` rejected by `VOTE_AGREE_MIN`).
 * **`CONFIRM_GOOD_FACES` sweep (`5` / `4` / `3`)**: `test.mp4` stayed at `29/29` cards (`1.00` cards/person, `0` wrong merges, `0` strangers called Known; median decision `1.40s` -> `1.30s` -> `1.20s`). `test2.mp4` stayed at `0` wrong merges and `0` strangers called Known, gaining `0018` at `confirm=3` (`26/26` -> `26/26` -> `27/27`, stranger visits decided `11/14` -> `11/14` -> `12/14`). On `test_crowd.mp4`, total cards went `21` (`9` Unknown) at `confirm=5` to `23` (`11` Unknown) at `confirm=4` and `3`, with `0` merges.
 
+### 10-Minute RTSP Live Health Check (Stage S14d)
+Streamed `test_crowd3.mp4` (`80.6s`, 3x `P2E_S5_C1.1`) in a continuous `-re -stream_loop -1` loop over MediaMTX TCP (`rtsp://localhost:8554/cam1`) into `python app.py` after `--reset` (`STATS_EVERY_SECONDS = 60`). Lag stayed flat (`0.03s–0.31s`), active tracks stayed bounded (`0–5`), cards settled at `23` (`12` Known + `11` Unknown, `0` merges), and `0` RTSP disconnects occurred across `601s`.
+
+| Elapsed | Analysed FPS | Lag | Cards | Active tracks |
+| --- | --- | --- | --- | --- |
+| `60s` | `14.1` | `0.31s` | `21` | `4` |
+| `120s` | `15.3` | `0.08s` | `21` | `0` |
+| `181s` | `13.5` | `0.24s` | `21` | `2` |
+| `241s` | `14.8` | `0.17s` | `21` | `2` |
+| `301s` | `15.7` | `0.03s` | `22` | `3` |
+| `361s` | `16.4` | `0.10s` | `22` | `0` |
+| `421s` | `16.5` | `0.04s` | `22` | `1` |
+| `481s` | `12.6` | `0.07s` | `23` | `4` |
+| `541s` | `14.9` | `0.06s` | `23` | `5` |
+| `601s` | `14.9` | `0.03s` | `23` | `1` |
+
 #### What Is and Is Not Verified
-* **Verified**: Visit-level Known/stranger accuracy (`15/15` Known visits, `0` stranger false positives, `0` wrong merges) and `1.51x–2.78x` real-time CPU speed on `test.mp4`, `test2.mp4`, `test3.mp4` (`P2E_S3_C3`), `test_crowd.mp4`, and 3-pass `test_crowd3.mp4` (`21 -> 22 -> 22` cards, `0` merges), plus the `CONFIRM_GOOD_FACES` (`5/4/3`) sweep.
-* **Not verified yet**: Leaving camera `C3` (`test4.mp4` — `P2L_S3_C3` / `P2L_S4_C3` not yet downloaded) and the 10-minute RTSP `[HEALTH]` run. Also note that on `P2E_S3_C3` (`test3.mp4`), faces top out at `52–62 px` (`0/0` with eye distance `>= 30 px`), so Known visits still hit `15/15` via the usable gate (`44 px`) while all `14` stranger visits stayed undecided (`< GOOD_FACE_PIXELS = 60`).
+* **Verified**: Visit-level Known/stranger accuracy (`15/15` Known visits, `0` stranger false positives, `0` wrong merges) and `1.51x–2.61x` real-time CPU speed on `test.mp4`, `test2.mp4`, `test3.mp4` (`P2E_S3_C3`), `test_crowd.mp4`, and 3-pass `test_crowd3.mp4` (`21 -> 22 -> 22` cards, `0` merges), the `CONFIRM_GOOD_FACES` (`5/4/3`) sweep, and the 10-minute RTSP `[HEALTH]` loop on `test_crowd3.mp4` (`0.03s–0.31s` lag, `0–5` tracks, `21 -> 23` cards, `0` disconnects).
+* **Not verified yet**: Leaving camera `C3` (`test4.mp4` — `P2L_S3_C3` / `P2L_S4_C3` not yet downloaded). Also note that on `P2E_S3_C3` (`test3.mp4`), faces top out at `52–62 px` (`0/0` with eye distance `>= 30 px`), so Known visits still hit `15/15` via the usable gate (`44 px`) while all `14` stranger visits stayed undecided (`< GOOD_FACE_PIXELS = 60`).
 
 ### Cross-Clip Validation with Frozen Constants (Stage S12)
 | Clip | Known recall | Strangers wrongly called Known | Cards per real person | Wrong merges |
@@ -225,3 +241,4 @@ Faces in the first part of every visit, and faces that fail the quality gates, c
 | **S14a** | Eye-position XML `--measure --clip` baseline on `test.mp4` and `test_crowd.mp4` | Pass |
 | **S14b** | Two-gate voting, velocity/greedy tracking, confirmation, and Unknown gallery cleanup | Pass |
 | **S14c** | Consistent all-GT-face definitions, `--baseline`, `test2.mp4` frozen check, and `--review` | Pass |
+| **S14d** | Off-angle `test3.mp4`, 3-pass `test_crowd3.mp4`, `confirm` sweep, and 10-min RTSP `[HEALTH]` check | Pass |
