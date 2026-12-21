@@ -297,7 +297,8 @@
     function uploadVideoFile(file) {
       if (!file) return;
       isUploading = true;
-      clearPageForNewUpload();
+      document.getElementById("uploadError").classList.add("hidden");
+      document.getElementById("uploadError").textContent = "";
       const wrap = document.getElementById("uploadProgressWrap");
       const bar = document.getElementById("uploadProgressBar");
       wrap.classList.remove("hidden");
@@ -317,6 +318,7 @@
         let data = {};
         try { data = JSON.parse(xhr.responseText); } catch (e) {}
         if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+          clearPageForNewUpload();
           bar.style.width = "100%";
           pollStatus();
           refreshGallery();
@@ -374,11 +376,13 @@
         textEl.textContent = "Converting " + (status.display_name || "video") + "...";
         wrap.classList.add("hidden");
       } else if (status.state === "analysing") {
+        document.getElementById("uploadProgressWrap").classList.add("hidden");
         const pct = Math.round((status.progress || 0) * 100);
         textEl.textContent = "Analysing " + (status.display_name || "video") + "... " + pct + "%";
         wrap.classList.remove("hidden");
         bar.style.width = pct + "%";
       } else if (status.state === "done") {
+        document.getElementById("uploadProgressWrap").classList.add("hidden");
         const dur = status.duration ? " (" + formatTime(status.duration) + ")" : "";
         textEl.textContent = "Done: " + (status.display_name || "video") + dur;
         wrap.classList.remove("hidden");
@@ -392,6 +396,7 @@
           }
         }
       } else if (status.state === "failed") {
+        document.getElementById("uploadProgressWrap").classList.add("hidden");
         textEl.textContent = "Failed: " + (status.error || "Unknown error.");
         textEl.classList.add("error-text");
         wrap.classList.add("hidden");
@@ -521,11 +526,11 @@
       }
       if (player.readyState >= 1) {
         player.currentTime = targetTime;
-        player.play();
+        player.play().catch(function () {});
       } else {
         player.onloadedmetadata = function () {
           player.currentTime = targetTime;
-          player.play();
+          player.play().catch(function () {});
         };
       }
     }

@@ -26,6 +26,7 @@ DATA_FOLDER = "data"
 DB_PATH = os.path.join(DATA_FOLDER, "app.db")
 FACES_FOLDER = os.path.join(DATA_FOLDER, "faces")
 FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
+# Folder storing torso clothes crops for confirmed Unknown cards.
 CLOTHES_FOLDER = os.path.join(DATA_FOLDER, "clothes")
 # Folder holding uploaded video, SQLite database, and crops in --upload mode.
 UPLOAD_DATA_DIR = "data_upload"

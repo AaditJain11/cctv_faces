@@ -47,17 +47,28 @@ cctv-faces/
   README.md         documentation and benchmark tables
   known/            enrolled people folders (3 photos each, kept on --reset)
   models/           YuNet and SFace .onnx model files
-  data/             runtime database (app.db), face crops (faces/), frames (frames/)
+  data/             live-mode database (app.db), crops (faces/, clothes/), frames (frames/)
+  data_upload/      upload-mode database (app.db), converted clip (current.mp4), crops, frames
 ```
 
 ## 4. How to Run
 
-### File Mode
+### Upload Mode (`--upload`)
+Upload a recorded video file from the browser, convert it for playback, and browse Known/Unknown cards with `mm:ss` visit jump:
+
+```powershell
+cd D:\cctv-faces
+python app.py --upload
+```
+
+Open **`http://127.0.0.1:5000`** in Chrome or Edge, then drag and drop a clip (or click **Choose video**).
+
+### Live File Mode (`--live`)
 Set `VIDEO_SOURCE = CLIP_FILE` at the top of `app.py`, then run:
 
 ```powershell
 cd D:\cctv-faces
-python app.py
+python app.py --live
 ```
 
 Open **`http://127.0.0.1:5000`** in Chrome or Edge.
@@ -79,16 +90,17 @@ cd D:\cctv-faces
 ffmpeg -re -stream_loop -1 -i test.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://localhost:8554/cam1
 ```
 
-3. **Terminal 3 (Start `app.py` within ~2 seconds of Terminal 2):**
+3. **Terminal 3 (Start `app.py --live` within ~2 seconds of Terminal 2):**
 ```powershell
 cd D:\cctv-faces
-python app.py
+python app.py --live
 ```
 
 Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 
 ### Reset & Measurement
-* **Reset database and saved images (keeps `known/`):** `python app.py --reset`
+* **Show CLI usage:** `python app.py`
+* **Reset live database and saved images (keeps `known/`):** `python app.py --reset`
 * **Measure crowd/eye-GT metrics on ChokePoint:** `python app.py --measure --clip test.mp4` (or `--clip test_crowd.mp4`, `--clip test2.mp4`)
 
 ## 5. Constants in `app.py`
@@ -97,10 +109,13 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | --- | --- | --- | --- |
 | **Video** | `VIDEO_SOURCE` | `"rtsp://localhost:8554/cam1"` | Input RTSP URL or local `.mp4` path |
 | | `CLIP_FILE` | `"test.mp4"` | Clip served to browser `/clip` and default `--measure` clip |
-| | `KNOWN_FOLDER`, `DATA_FOLDER` | `"known"`, `"data"` | Enrolment photos folder and runtime output folder |
-| | `DB_PATH`, `FACES_FOLDER`, `FRAMES_FOLDER` | `data/app.db`, `data/faces`, `data/frames` | SQLite DB path and saved crop/frame directories |
+| | `KNOWN_FOLDER`, `DATA_FOLDER`, `UPLOAD_DATA_DIR` | `"known"`, `"data"`, `"data_upload"` | Enrolment photos, live output folder, and upload-mode output folder |
+| | `DB_PATH`, `FACES_FOLDER`, `FRAMES_FOLDER`, `CLOTHES_FOLDER` | `data/app.db`, `faces`, `frames`, `clothes` | SQLite DB path and saved face, frame, and torso crop directories |
 | | `DEFAULT_CLIP_FPS`, `MIN_CLIP_DURATION_SECONDS` | `30.0`, `1.0` | Fallback FPS and minimum loop duration for RTSP wrap |
 | | `FPS_REPORT_SECONDS`, `STATS_EVERY_SECONDS`, `READ_WAIT_SECONDS` | `1.0`, `60`, `0.005` | Console FPS interval, `[HEALTH]` print interval, and idle wait |
+| **Upload** | `MAX_UPLOAD_MB`, `BYTES_PER_MB`, `ALLOWED_EXTENSIONS` | `500`, `1048576`, `mp4/avi/mov/mkv/webm/m4v` | Upload size limit and allowed video extensions |
+| | `UPLOAD_OUTPUT_NAME`, `UPLOAD_PROGRESS_SECONDS`, `UPLOAD_KEYFRAME_SECONDS` | `"current.mp4"`, `1.0`, `1` | Fixed converted clip filename, progress cadence, and keyframe interval |
+| | `UPLOAD_VIDEO_CODEC`, `UPLOAD_PIXEL_FORMAT`, `MIN_VIDEO_FPS`, `MAX_VIDEO_FPS` | `"libx264"`, `"yuv420p"`, `1.0`, `120.0` | FFmpeg transcode codec/pixel format and valid source FPS range |
 | **Faces** | `DETECTOR_MODEL_PATH`, `RECOGNIZER_MODEL_PATH` | `models/*.onnx` | File paths to YuNet and SFace ONNX models |
 | | `DETECT_SCORE`, `MIN_FACE_PIXELS` | `0.85`, `40` | Minimum YuNet score and box width/height to track a face |
 | | `GOOD_DETECT_SCORE`, `GOOD_FACE_PIXELS`, `GOOD_NOSE_OFFSET_RATIO` | `0.9`, `60`, `0.25` | Strict gate required for Unknown cards and saved fingerprints |
@@ -242,3 +257,5 @@ Streamed `test_crowd3.mp4` (`80.6s`, 3x `P2E_S5_C1.1`) in a continuous `-re -str
 | **S14b** | Two-gate voting, velocity/greedy tracking, confirmation, and Unknown gallery cleanup | Pass |
 | **S14c** | Consistent all-GT-face definitions, `--baseline`, `test2.mp4` frozen check, and `--review` | Pass |
 | **S14d** | Off-angle `test3.mp4`, 3-pass `test_crowd3.mp4`, `confirm` sweep, and 10-min RTSP `[HEALTH]` check | Pass |
+| **U1** | `--live` / `--upload` CLI modes, `data_upload/`, `process_video_file`, clothes crops, `/api/upload` & `/api/status` | Pass |
+| **U2** | Single-page upload UI in `index.html` (XHR progress, live status/gallery, filters, `mm:ss` jump, error states) | Pass |

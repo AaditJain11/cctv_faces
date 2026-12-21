@@ -190,6 +190,7 @@ def merge_people(db_path, keep_id, drop_id):
     """Move fingerprints and visits from drop_id to keep_id, then delete drop_id."""
     conn = open_connection(db_path)
     cur = conn.cursor()
+    cur.execute("UPDATE people SET clothes_crop_path = COALESCE((SELECT clothes_crop_path FROM people WHERE id = ?), '') WHERE id = ? AND COALESCE(clothes_crop_path, '') = ''", (drop_id, keep_id))
     cur.execute("UPDATE fingerprints SET person_id = ? WHERE person_id = ?", (keep_id, drop_id))
     cur.execute("UPDATE appearances SET person_id = ? WHERE person_id = ?", (keep_id, drop_id))
     cur.execute("DELETE FROM seen_together WHERE person_a = ? OR person_b = ?", (drop_id, drop_id))
