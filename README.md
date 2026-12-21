@@ -53,6 +53,16 @@ cctv-faces/
 
 ## 4. How to Run
 
+### Launcher Mode (Default)
+Run with no flags to open the two-option mode selector (**RTSP / Live Mode** or **Upload Mode**) in the browser, with a **Switch Mode** button to change modes anytime:
+
+```powershell
+cd D:\cctv-faces
+python app.py
+```
+
+Open **`http://127.0.0.1:5000`** in Chrome or Edge. You can also jump straight into either mode from the CLI with `--live` or `--upload`.
+
 ### Upload Mode (`--upload`)
 Upload a recorded video file from the browser, convert it for playback, and browse Known/Unknown cards with `mm:ss` visit jump:
 
@@ -99,7 +109,7 @@ python app.py --live
 Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 
 ### Reset & Measurement
-* **Show CLI usage:** `python app.py`
+* **Show CLI usage:** `python app.py --help`
 * **Reset live database and saved images (keeps `known/`):** `python app.py --reset`
 * **Measure crowd/eye-GT metrics on ChokePoint:** `python app.py --measure --clip test.mp4` (or `--clip test_crowd.mp4`, `--clip test2.mp4`)
 
@@ -109,10 +119,10 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | --- | --- | --- | --- |
 | **Video** | `VIDEO_SOURCE` | `"rtsp://localhost:8554/cam1"` | Input RTSP URL or local `.mp4` path |
 | | `CLIP_FILE` | `"test.mp4"` | Clip served to browser `/clip` and default `--measure` clip |
-| | `KNOWN_FOLDER`, `DATA_FOLDER`, `UPLOAD_DATA_DIR` | `"known"`, `"data"`, `"data_upload"` | Enrolment photos, live output folder, and upload-mode output folder |
+| | `KNOWN_FOLDER`, `LIVE_DATA_DIR`, `UPLOAD_DATA_DIR` | `"known"`, `"data"`, `"data_upload"` | Enrolment photos, live output folder, and upload-mode output folder |
 | | `DB_PATH`, `FACES_FOLDER`, `FRAMES_FOLDER`, `CLOTHES_FOLDER` | `data/app.db`, `faces`, `frames`, `clothes` | SQLite DB path and saved face, frame, and torso crop directories |
 | | `DEFAULT_CLIP_FPS`, `MIN_CLIP_DURATION_SECONDS` | `30.0`, `1.0` | Fallback FPS and minimum loop duration for RTSP wrap |
-| | `FPS_REPORT_SECONDS`, `STATS_EVERY_SECONDS`, `READ_WAIT_SECONDS` | `1.0`, `60`, `0.005` | Console FPS interval, `[HEALTH]` print interval, and idle wait |
+| | `FPS_REPORT_SECONDS`, `STATS_EVERY_SECONDS`, `READ_WAIT_SECONDS`, `LIVE_STOP_TIMEOUT_SECONDS` | `1.0`, `60`, `0.005`, `2.0` | Console FPS interval, `[HEALTH]` interval, idle wait, and live thread stop timeout |
 | **Upload** | `MAX_UPLOAD_MB`, `BYTES_PER_MB`, `ALLOWED_EXTENSIONS` | `500`, `1048576`, `mp4/avi/mov/mkv/webm/m4v` | Upload size limit and allowed video extensions |
 | | `UPLOAD_OUTPUT_NAME`, `UPLOAD_PROGRESS_SECONDS`, `UPLOAD_KEYFRAME_SECONDS` | `"current.mp4"`, `1.0`, `1` | Fixed converted clip filename, progress cadence, and keyframe interval |
 | | `UPLOAD_VIDEO_CODEC`, `UPLOAD_PIXEL_FORMAT`, `MIN_VIDEO_FPS`, `MAX_VIDEO_FPS` | `"libx264"`, `"yuv420p"`, `1.0`, `120.0` | FFmpeg transcode codec/pixel format and valid source FPS range |

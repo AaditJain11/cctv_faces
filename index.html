@@ -17,6 +17,73 @@
     .hidden {
       display: none !important;
     }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .mode-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .mode-badge {
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #93c5fd;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: bold;
+    }
+    .mode-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 20px;
+      max-width: 920px;
+      margin: 24px auto;
+    }
+    .mode-card {
+      background: #1f2937;
+      border: 1px solid #374151;
+      border-radius: 10px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .mode-card p {
+      margin: 0;
+      color: #d1d5db;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .source-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #4b5563;
+      background: #111827;
+      color: #f3f4f6;
+      font-size: 14px;
+      margin-top: 6px;
+    }
+    .hint-box {
+      background: #111827;
+      border-radius: 6px;
+      padding: 10px;
+      font-size: 12px;
+      color: #9ca3af;
+      line-height: 1.45;
+    }
+    .hint-box code {
+      color: #e5e7eb;
+    }
     .layout {
       display: grid;
       grid-template-columns: 1.2fr 1fr;
@@ -55,6 +122,12 @@
     }
     button:hover {
       background: #1d4ed8;
+    }
+    .secondary-btn {
+      background: #374151;
+    }
+    .secondary-btn:hover {
+      background: #4b5563;
     }
     .drop-zone {
       border: 2px dashed #4b5563;
@@ -194,11 +267,62 @@
   </style>
 </head>
 <body>
-  <h1>CCTV Face Prototype</h1>
-  <div class="layout">
+  <div class="topbar">
+    <h1>CCTV Face Prototype</h1>
+    <div id="modeBar" class="mode-bar hidden">
+      <span id="modeBadge" class="mode-badge"></span>
+      <button id="switchModeBtn" type="button" class="secondary-btn" onclick="switchMode('choose')">Switch Mode</button>
+      <span id="modeError" class="error-text hidden" style="margin-top: 0;"></span>
+    </div>
+  </div>
+
+  <div id="chooseScreen" class="hidden">
+    <p style="text-align: center; color: #d1d5db; margin: 0 0 8px 0;">Choose how you want to run face detection and recognition:</p>
+    <div class="mode-grid">
+      <div class="mode-card">
+        <div>
+          <h2>RTSP / Live Mode</h2>
+          <p>Stream a live RTSP camera (MediaMTX + FFmpeg) or local video file in real time with live bounding boxes and gallery updates.</p>
+          <label style="display: block; margin-top: 12px; font-size: 13px; color: #9ca3af;">
+            Stream URL or local clip
+            <input id="rtspSourceInput" class="source-input" type="text" value="rtsp://localhost:8554/cam1">
+          </label>
+          <div class="hint-box" style="margin-top: 10px;">
+            For fake RTSP camera, start MediaMTX &amp; FFmpeg first:<br>
+            <code>ffmpeg -re -stream_loop -1 -i test.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://localhost:8554/cam1</code>
+          </div>
+        </div>
+        <div>
+          <button id="startLiveBtn" type="button" onclick="startSelectedLive()">Start RTSP Mode</button>
+        </div>
+      </div>
+
+      <div class="mode-card">
+        <div>
+          <h2>Upload Mode</h2>
+          <p>Upload a recorded video file (.mp4, .avi, .mov, .mkv, .webm, .m4v). FFmpeg prepares it for seeking and builds Known/Unknown cards with clothes crops.</p>
+          <div class="hint-box" style="margin-top: 12px;">
+            Upload results are saved separately in <code>data_upload/</code> and never overwrite live <code>data/</code>.
+          </div>
+        </div>
+        <div>
+          <button id="startUploadBtn" type="button" onclick="switchMode('upload')">Open Upload Mode</button>
+        </div>
+      </div>
+    </div>
+    <div id="chooseError" class="error-text hidden" style="text-align: center;"></div>
+  </div>
+
+  <div id="workspaceScreen" class="layout hidden">
     <div class="panel">
       <div id="liveSection">
         <h2>Live Camera</h2>
+        <div id="liveStatusLine" class="status-line hidden">
+          <div id="liveStatusText"></div>
+          <div id="liveRetryRow" class="hidden" style="margin-top: 8px;">
+            <button type="button" onclick="retryLiveConnection()">Retry Connection</button>
+          </div>
+        </div>
         <img id="liveStream" alt="Live CCTV stream">
       </div>
 
@@ -248,19 +372,27 @@
 
   <script>
     const JUMP_BACK_SECONDS = 3;
-    let currentMode = "live";
+    let currentMode = "choose";
+    let currentSource = "rtsp://localhost:8554/cam1";
     let currentFilter = "all";
     let latestPeople = [];
     let latestStatus = { state: "idle", progress: 0, display_name: "", duration: 0, error: "" };
     let clipVersion = 0;
     let clipLoadedForDone = false;
     let isUploading = false;
+    let statusTimer = null;
+    let galleryTimer = null;
 
     function formatTime(seconds) {
       const total = Math.max(0, Math.floor(seconds));
       const mins = String(Math.floor(total / 60)).padStart(2, "0");
       const secs = String(total % 60).padStart(2, "0");
       return mins + ":" + secs;
+    }
+
+    function stopTimers() {
+      if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+      if (galleryTimer) { clearInterval(galleryTimer); galleryTimer = null; }
     }
 
     function setFilter(filterName) {
@@ -407,9 +539,32 @@
       const seq = clipVersion;
       const response = await fetch("/api/status", { cache: "no-store" });
       const status = await response.json();
-      if (isUploading || seq !== clipVersion) return;
+      if (currentMode !== "upload" || isUploading || seq !== clipVersion) return;
       renderStatus(status);
       renderGallery();
+    }
+
+    async function pollLiveStatus() {
+      const response = await fetch("/api/live_status", { cache: "no-store" });
+      const status = await response.json();
+      if (currentMode !== "live") return;
+      const line = document.getElementById("liveStatusLine");
+      const text = document.getElementById("liveStatusText");
+      const retryRow = document.getElementById("liveRetryRow");
+      text.classList.remove("error-text");
+      if (status.state === "connecting") {
+        line.classList.remove("hidden");
+        retryRow.classList.add("hidden");
+        text.textContent = "Connecting to " + status.source + "...";
+      } else if (status.state === "error") {
+        line.classList.remove("hidden");
+        retryRow.classList.remove("hidden");
+        text.textContent = status.error || "Live stream error.";
+        text.classList.add("error-text");
+      } else {
+        line.classList.add("hidden");
+        retryRow.classList.add("hidden");
+      }
     }
 
     function buildPersonCard(person) {
@@ -488,10 +643,12 @@
     }
 
     async function refreshGallery() {
+      if (currentMode === "choose") return;
       const seq = clipVersion;
+      const modeAtCall = currentMode;
       const response = await fetch("/api/people", { cache: "no-store" });
       const people = await response.json();
-      if (isUploading || seq !== clipVersion) return;
+      if (currentMode !== modeAtCall || isUploading || seq !== clipVersion) return;
       latestPeople = people;
       renderGallery();
     }
@@ -569,31 +726,89 @@
       document.getElementById("statusText").textContent = "Downloaded capture.png.";
     }
 
-    async function initPage() {
-      try {
-        const res = await fetch("/api/mode", { cache: "no-store" });
-        const data = await res.json();
-        currentMode = data.mode || "live";
-      } catch (e) {
-        currentMode = "live";
+    async function enterMode(mode, source) {
+      stopTimers();
+      currentMode = mode;
+      if (source) {
+        currentSource = source;
+        document.getElementById("rtspSourceInput").value = source;
+      }
+      document.getElementById("modeError").classList.add("hidden");
+      document.getElementById("chooseError").classList.add("hidden");
+      clearPageForNewUpload();
+
+      if (mode === "choose") {
+        document.getElementById("liveStream").removeAttribute("src");
+        document.getElementById("modeBar").classList.add("hidden");
+        document.getElementById("workspaceScreen").classList.add("hidden");
+        document.getElementById("chooseScreen").classList.remove("hidden");
+        return;
       }
 
-      if (currentMode === "upload") {
+      document.getElementById("chooseScreen").classList.add("hidden");
+      document.getElementById("workspaceScreen").classList.remove("hidden");
+      document.getElementById("modeBar").classList.remove("hidden");
+
+      if (mode === "upload") {
+        document.getElementById("modeBadge").textContent = "Upload Mode";
+        document.getElementById("liveStream").removeAttribute("src");
         document.getElementById("liveSection").classList.add("hidden");
         document.getElementById("uploadSection").classList.remove("hidden");
         document.getElementById("filterRow").classList.remove("hidden");
-        document.getElementById("statusText").textContent = "Click a person in the gallery to see visits.";
         setupUploadControls();
         await pollStatus();
         await refreshGallery();
-        setInterval(pollStatus, 1000);
-        setInterval(refreshGallery, 2000);
+        statusTimer = setInterval(pollStatus, 1000);
+        galleryTimer = setInterval(refreshGallery, 2000);
       } else {
-        document.getElementById("liveStream").src = "/live";
-        document.getElementById("clipPlayer").src = "/clip";
+        document.getElementById("modeBadge").textContent = "RTSP / Live Mode (" + currentSource + ")";
+        document.getElementById("uploadSection").classList.add("hidden");
+        document.getElementById("filterRow").classList.add("hidden");
+        document.getElementById("liveSection").classList.remove("hidden");
+        document.getElementById("liveStream").src = "/live?t=" + Date.now();
+        document.getElementById("clipPlayer").src = "/clip?t=" + Date.now();
+        await pollLiveStatus();
         await refreshGallery();
-        setInterval(refreshGallery, 2000);
+        statusTimer = setInterval(pollLiveStatus, 1000);
+        galleryTimer = setInterval(refreshGallery, 2000);
       }
+    }
+
+    async function switchMode(mode, source) {
+      const res = await fetch("/api/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: mode, source: source || null })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const errEl = document.getElementById(currentMode === "choose" ? "chooseError" : "modeError");
+        errEl.textContent = data.error || "Could not switch mode.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      await enterMode(data.mode, data.source);
+    }
+
+    function startSelectedLive() {
+      const src = document.getElementById("rtspSourceInput").value.trim();
+      switchMode("live", src);
+    }
+
+    function retryLiveConnection() {
+      switchMode("live", currentSource);
+    }
+
+    async function initPage() {
+      let mode = "choose";
+      let source = "rtsp://localhost:8554/cam1";
+      try {
+        const res = await fetch("/api/mode", { cache: "no-store" });
+        const data = await res.json();
+        mode = data.mode || "choose";
+        if (data.source) source = data.source;
+      } catch (e) {}
+      await enterMode(mode, source);
     }
 
     initPage();

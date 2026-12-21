@@ -23,6 +23,8 @@ VIDEO_SOURCE = "rtsp://localhost:8554/cam1"
 CLIP_FILE = "test.mp4"
 KNOWN_FOLDER = "known"
 DATA_FOLDER = "data"
+# Immutable folder name for --live mode so switching back from --upload never reuses data_upload/.
+LIVE_DATA_DIR = "data"
 DB_PATH = os.path.join(DATA_FOLDER, "app.db")
 FACES_FOLDER = os.path.join(DATA_FOLDER, "faces")
 FRAMES_FOLDER = os.path.join(DATA_FOLDER, "frames")
@@ -36,6 +38,8 @@ FPS_REPORT_SECONDS = 1.0
 # Print RTSP live-run health (FPS, lag, cards, tracks) once per this many seconds.
 STATS_EVERY_SECONDS = 60
 READ_WAIT_SECONDS = 0.005
+# Seconds to wait for the live worker thread to stop when switching modes.
+LIVE_STOP_TIMEOUT_SECONDS = 2.0
 
 # --- Upload ---
 # Maximum allowed uploaded video file size in megabytes.
@@ -192,8 +196,12 @@ raw_frame_lock = threading.Lock()
 latest_raw_frame = None
 latest_raw_time = 0.0
 stream_ended = False
-active_mode = "live"
+active_mode = "choose"
+mode_lock = threading.Lock()
+live_stop_event = None
+live_thread = None
 status_lock = threading.Lock()
+live_status = {"state": "idle", "source": VIDEO_SOURCE, "error": ""}
 upload_status = {"state": "idle", "progress": 0.0, "display_name": "", "duration": 0.0, "error": ""}
 
 def set_active_data_dir(data_dir):
@@ -1336,20 +1344,24 @@ def update_latest_jpeg(frame):
     with frame_lock:
         latest_jpeg_bytes = jpeg_buffer.tobytes()
 
-def read_frames_loop(capture, is_rtsp):
+def read_frames_loop(capture, is_rtsp, stop_event=None):
     """Continuously drain the camera/RTSP buffer so frames never pixelate or lag."""
     global latest_raw_frame, latest_raw_time, stream_ended
-    while True:
-        read_ok, frame = capture.read()
-        if not read_ok:
-            if is_rtsp:
-                print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
-                stream_ended = True
-                break
-            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            continue
-        with raw_frame_lock:
-            latest_raw_frame, latest_raw_time = frame, time.time()
+    try:
+        while stop_event is None or not stop_event.is_set():
+            read_ok, frame = capture.read()
+            if not read_ok:
+                if is_rtsp:
+                    print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
+                    stream_ended = True
+                    set_live_status(state="error", error="RTSP stream disconnected. Check MediaMTX and FFmpeg.")
+                    break
+                capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                continue
+            with raw_frame_lock:
+                latest_raw_frame, latest_raw_time = frame, time.time()
+    finally:
+        capture.release()
 
 def next_raw_frame():
     """Return (frame_copy, read_time, newest_read_time) or (None, 0.0, 0.0)."""
@@ -1367,27 +1379,32 @@ def report_fps(fps_frame_count, window_start_time, frames_per_second):
         return 0, time.time(), frames_per_second
     return fps_frame_count, window_start_time, frames_per_second
 
-def setup_video_state(source):
+def setup_video_state(source, stop_event=None):
     """Load models, database fingerprints, and start the background frame reader."""
     global latest_raw_frame, stream_ended
     stream_ended, latest_raw_frame = False, None
-    ensure_data_folders()
-    db.init_db(DB_PATH)
+    set_live_status(state="connecting", source=source, error="")
+    ensure_data_folders(); db.init_db(DB_PATH)
     detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
     known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
     unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="face")
     unknown_clothes = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="clothes")
     is_rtsp = source.startswith("rtsp://")
     clip_duration = get_clip_duration(CLIP_FILE) if is_rtsp else 0.0
-    threading.Thread(target=read_frames_loop, args=(open_video(source), is_rtsp), daemon=True).start()
+    threading.Thread(target=read_frames_loop, args=(open_video(source), is_rtsp, stop_event), daemon=True).start()
+    set_live_status(state="running", source=source, error="")
     return detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration
 
-def run_video_thread(source):
-    """Run video_loop and print a full traceback if an unexpected error occurs."""
+def run_video_thread(source, stop_event=None):
+    """Run video_loop and update live_status if opening the stream fails."""
     try:
-        video_loop(source)
-    except Exception:
+        video_loop(source, stop_event)
+    except SystemExit:
+        hint = "Start MediaMTX and FFmpeg first, then click Retry." if source.startswith("rtsp://") else f"Make sure '{source}' exists."
+        set_live_status(state="error", source=source, error=f"Could not open '{source}'. {hint}")
+    except Exception as exc:
         traceback.print_exc()
+        set_live_status(state="error", source=source, error=str(exc))
 
 def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks):
     """Trigger Unknown gallery cleanup once every MERGE_EVERY_SECONDS."""
@@ -1408,12 +1425,12 @@ def maybe_print_health(start_t, last_h, h_count, frame_t, tracks):
     print(f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={h_count / (now - last_h):.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}")
     return now, 0
 
-def video_loop(source):
+def video_loop(source, stop_event=None):
     """Run face recognition in the background and update the latest JPEG frame."""
-    detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source)
+    detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source, stop_event)
     stream_start, last_seen, unknown_seen, tracks = time.time(), {}, {}, []
     fps_count, window_start, fps, raw_count, last_merge, last_h, h_count = 0, time.time(), 0.0, 0, 0.0, time.time(), 0
-    while not stream_ended:
+    while not stream_ended and (stop_event is None or not stop_event.is_set()):
         frame, frame_t, _ = next_raw_frame()
         if frame is None:
             time.sleep(READ_WAIT_SECONDS); continue
@@ -1430,8 +1447,8 @@ def video_loop(source):
         update_latest_jpeg(frame)
 
 def generate_live_frames():
-    """Yield multipart JPEG frames continuously for the browser <img> tag."""
-    while True:
+    """Yield multipart JPEG frames continuously while live mode is active."""
+    while active_mode == "live":
         with frame_lock:
             jpeg = latest_jpeg_bytes
         if jpeg is not None:
@@ -1590,19 +1607,81 @@ def start_upload_job(file_obj, display_name, ext):
     threading.Thread(target=run_upload_job, args=(original_path,), daemon=True).start()
     return jsonify({"ok": True})
 
+def get_live_status():
+    """Return a thread-safe copy of the current live stream status."""
+    with status_lock:
+        return dict(live_status)
+
+def set_live_status(**fields):
+    """Update one or more fields of live_status under status_lock."""
+    with status_lock:
+        live_status.update(fields)
+
+def stop_live_worker():
+    """Stop any running live-mode worker thread and clear stale frame buffers."""
+    global live_stop_event, live_thread, latest_jpeg_bytes, latest_raw_frame, stream_ended
+    if live_stop_event is not None:
+        live_stop_event.set()
+    stream_ended = True
+    if live_thread is not None and live_thread.is_alive():
+        live_thread.join(timeout=LIVE_STOP_TIMEOUT_SECONDS)
+    live_stop_event, live_thread = None, None
+    with frame_lock:
+        latest_jpeg_bytes = None
+    with raw_frame_lock:
+        latest_raw_frame = None
+    set_live_status(state="idle", error="")
+
+def start_live_worker(source):
+    """Start the background live-mode video thread for source."""
+    global live_stop_event, live_thread
+    live_stop_event = threading.Event()
+    set_live_status(state="connecting", source=source, error="")
+    live_thread = threading.Thread(target=run_video_thread, args=(source, live_stop_event), daemon=True)
+    live_thread.start()
+
+def activate_mode(mode, source=None):
+    """Switch the server cleanly between 'choose', 'live', and 'upload' modes."""
+    global active_mode
+    if mode not in ("choose", "live", "upload"):
+        return {"error": "Invalid mode. Use 'live', 'upload', or 'choose'."}, 400
+    with mode_lock:
+        if active_mode == "upload" and mode != "upload" and get_upload_status()["state"] in ("converting", "analysing"):
+            return {"error": "Cannot switch mode while an upload is processing."}, 409
+        stop_live_worker()
+        active_mode = mode
+        if mode == "upload":
+            set_active_data_dir(UPLOAD_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); check_ffmpeg_on_path()
+        elif mode == "live":
+            target_source = (source or "").strip() or VIDEO_SOURCE
+            set_active_data_dir(LIVE_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); start_live_worker(target_source)
+        return {"mode": active_mode, "source": get_live_status()["source"]}, 200
+
 @web_app.route("/")
 def home_page():
     """Serve the single-page web interface."""
     return send_file("index.html")
 
+@web_app.route("/live")
 def live_stream():
-    """Stream annotated live frames as Motion JPEG."""
+    """Stream annotated live frames as Motion JPEG when live mode is active."""
+    if active_mode != "live":
+        return jsonify({"error": "Live stream is only available in live mode."}), 404
     return Response(generate_live_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
-@web_app.route("/api/mode")
+@web_app.route("/api/mode", methods=["GET", "POST"])
 def api_mode():
-    """Return the active server mode ('live' or 'upload')."""
-    return jsonify({"mode": active_mode})
+    """Get or switch the active server mode ('choose', 'live', or 'upload')."""
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        payload, code = activate_mode(data.get("mode", ""), data.get("source"))
+        return jsonify(payload), code
+    return jsonify({"mode": active_mode, "source": get_live_status()["source"]})
+
+@web_app.route("/api/live_status")
+def api_live_status():
+    """Return current live/RTSP stream connection status as JSON."""
+    return jsonify(get_live_status())
 
 @web_app.route("/api/status")
 def api_status():
@@ -1635,7 +1714,9 @@ def api_person_detail(person_id):
 @web_app.route("/clip")
 def serve_clip():
     """Serve the active video clip with range support so seeking works in browsers."""
-    clip_path = os.path.join(UPLOAD_DATA_DIR, UPLOAD_OUTPUT_NAME) if active_mode == "upload" else CLIP_FILE
+    src = get_live_status()["source"]
+    live_clip = src if (active_mode == "live" and not src.startswith("rtsp://") and os.path.isfile(src)) else CLIP_FILE
+    clip_path = os.path.join(UPLOAD_DATA_DIR, UPLOAD_OUTPUT_NAME) if active_mode == "upload" else live_clip
     if not os.path.isfile(clip_path):
         return jsonify({"error": "Clip not available yet."}), 404
     return send_file(clip_path, conditional=True)
@@ -1645,18 +1726,9 @@ def serve_image(image_name):
     """Serve saved face crops, clothes crops, and full frames from the active data folder."""
     return send_from_directory(DATA_FOLDER, image_name)
 
-def start_server(mode):
-    """Initialize active data directory, mode-specific routes/threads, and start Flask."""
-    global active_mode
-    active_mode = mode
-    set_active_data_dir(UPLOAD_DATA_DIR if mode == "upload" else DATA_FOLDER)
-    db.init_db(DB_PATH)
-    ensure_data_folders()
-    if mode == "live":
-        web_app.add_url_rule("/live", "live_stream", live_stream)
-        threading.Thread(target=run_video_thread, args=(VIDEO_SOURCE,), daemon=True).start()
-    else:
-        check_ffmpeg_on_path()
+def start_server(mode="choose"):
+    """Initialize selected server mode ('choose', 'live', or 'upload') and start Flask."""
+    activate_mode(mode)
     print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
     web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
 
@@ -1669,9 +1741,11 @@ if __name__ == "__main__":
     elif "--review" in sys.argv:
         clip, _, _, confirm_n = parse_measure_args(sys.argv)
         run_review(clip, confirm_n)
+    elif "--help" in sys.argv or "-h" in sys.argv:
+        print("Usage: python app.py [--live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]]")
     elif "--live" in sys.argv:
         start_server("live")
     elif "--upload" in sys.argv:
         start_server("upload")
     else:
-        print("Usage: python app.py --live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]")
+        start_server("choose")
