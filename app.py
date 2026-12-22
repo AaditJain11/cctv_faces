@@ -1734,8 +1734,9 @@ def start_server(mode="choose"):
 
 if __name__ == "__main__":
     if "--reset" in sys.argv:
-        db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
-        print("Cleared data/ and reset the database. known/ was kept.")
+        for folder in (LIVE_DATA_DIR, UPLOAD_DATA_DIR):
+            set_active_data_dir(folder); db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
+        print("Cleared data/ and data_upload/ and reset databases. known/ was kept.")
     elif "--measure" in sys.argv:
         run_measure(*parse_measure_args(sys.argv))
     elif "--review" in sys.argv:

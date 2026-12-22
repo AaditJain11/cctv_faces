@@ -597,19 +597,19 @@
         tag.className = "tag " + person.kind;
         tag.textContent = person.kind === "known" ? "Known" : "Unknown";
         card.appendChild(tag);
+      }
 
-        if (person.kind === "unknown" && person.clothes_crop_path) {
-          const clothesWrap = document.createElement("div");
-          clothesWrap.className = "clothes-wrap";
-          const cImg = document.createElement("img");
-          cImg.src = "/image/" + person.clothes_crop_path;
-          cImg.alt = "clothes";
-          const cLabel = document.createElement("span");
-          cLabel.textContent = "clothes";
-          clothesWrap.appendChild(cImg);
-          clothesWrap.appendChild(cLabel);
-          card.appendChild(clothesWrap);
-        }
+      if (person.clothes_crop_path) {
+        const clothesWrap = document.createElement("div");
+        clothesWrap.className = "clothes-wrap";
+        const cImg = document.createElement("img");
+        cImg.src = "/image/" + person.clothes_crop_path;
+        cImg.alt = "clothes";
+        const cLabel = document.createElement("span");
+        cLabel.textContent = "clothes";
+        clothesWrap.appendChild(cImg);
+        clothesWrap.appendChild(cLabel);
+        card.appendChild(clothesWrap);
       }
       return card;
     }
