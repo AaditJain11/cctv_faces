@@ -260,6 +260,30 @@
       margin: 4px 6px 4px 0;
       background: #374151;
     }
+    .promote-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid #374151;
+    }
+    .promote-input {
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid #4b5563;
+      background: #111827;
+      color: #f3f4f6;
+      font-size: 14px;
+      min-width: 180px;
+    }
+    .danger-btn {
+      background: #991b1b;
+    }
+    .danger-btn:hover {
+      background: #b91c1c;
+    }
     #statusText {
       font-size: 13px;
       color: #93c5fd;
@@ -270,6 +294,7 @@
   <div class="topbar">
     <h1>CCTV Face Prototype</h1>
     <div id="modeBar" class="mode-bar hidden">
+      <span id="knownBadge" class="mode-badge"></span>
       <span id="modeBadge" class="mode-badge"></span>
       <button id="switchModeBtn" type="button" class="secondary-btn" onclick="switchMode('choose')">Switch Mode</button>
       <span id="modeError" class="error-text hidden" style="margin-top: 0;"></span>
@@ -277,7 +302,7 @@
   </div>
 
   <div id="chooseScreen" class="hidden">
-    <p style="text-align: center; color: #d1d5db; margin: 0 0 8px 0;">Choose how you want to run face detection and recognition:</p>
+    <p style="text-align: center; color: #d1d5db; margin: 0 0 8px 0;">Choose how you want to run face detection and recognition (<span id="chooseKnownText">0 Known enrolled</span>):</p>
     <div class="mode-grid">
       <div class="mode-card">
         <div>
@@ -617,23 +642,30 @@
     function renderGallery() {
       const gallery = document.getElementById("gallery");
       gallery.innerHTML = "";
-      const visible = currentMode === "upload" && currentFilter !== "all"
+      const visible = currentFilter !== "all"
         ? latestPeople.filter(function (p) { return p.kind === currentFilter; })
         : latestPeople;
 
-      if (currentMode === "upload" && visible.length === 0) {
-        const msg = document.createElement("div");
-        msg.className = "empty-msg";
-        if (latestStatus.state === "idle" || latestStatus.state === "failed") {
-          msg.textContent = "Upload a video to get started";
-        } else if (latestStatus.state === "done" && latestPeople.length === 0) {
-          msg.textContent = "No people found";
+      if (visible.length === 0) {
+        if (currentMode === "upload") {
+          const msg = document.createElement("div");
+          msg.className = "empty-msg";
+          if (latestStatus.state === "idle" || latestStatus.state === "failed") {
+            msg.textContent = "Upload a video to get started";
+          } else if (latestStatus.state === "done" && latestPeople.length === 0) {
+            msg.textContent = "No people found";
+          } else if (latestPeople.length > 0) {
+            msg.textContent = "No " + currentFilter + " people found";
+          } else {
+            msg.textContent = "Analysing video...";
+          }
+          gallery.appendChild(msg);
         } else if (latestPeople.length > 0) {
+          const msg = document.createElement("div");
+          msg.className = "empty-msg";
           msg.textContent = "No " + currentFilter + " people found";
-        } else {
-          msg.textContent = "Analysing video...";
+          gallery.appendChild(msg);
         }
-        gallery.appendChild(msg);
         return;
       }
 
@@ -653,12 +685,62 @@
       renderGallery();
     }
 
+    function updateKnownCounts(knownCount, knownFolder) {
+      const label = knownCount === 0
+        ? "0 Known enrolled (all start Unknown)"
+        : knownCount + " Known enrolled";
+      document.getElementById("chooseKnownText").textContent = label + (knownFolder ? " in " + knownFolder + "/" : "");
+      document.getElementById("knownBadge").textContent = knownCount + " Known";
+    }
+
+    async function promotePerson(personId) {
+      const input = document.getElementById("promoteNameInput");
+      const msgEl = document.getElementById("promoteMsg");
+      const name = input ? input.value.trim() : "";
+      if (!name) {
+        msgEl.textContent = "Enter a name first.";
+        msgEl.className = "error-text";
+        return;
+      }
+      const res = await fetch("/api/people/" + personId + "/name", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        msgEl.textContent = data.error || "Could not name person.";
+        msgEl.className = "error-text";
+        return;
+      }
+      updateKnownCounts(data.known_count);
+      await refreshGallery();
+      await loadAppearances(data.id);
+    }
+
+    async function removeKnownPerson(personId) {
+      const msgEl = document.getElementById("promoteMsg");
+      const res = await fetch("/api/people/" + personId + "/known", { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) {
+        msgEl.textContent = data.error || "Could not remove Known person.";
+        msgEl.className = "error-text";
+        return;
+      }
+      updateKnownCounts(data.known_count);
+      document.getElementById("appearancesPanel").innerHTML = "";
+      await refreshGallery();
+    }
+
     async function loadAppearances(personId) {
       const response = await fetch("/api/people/" + personId, { cache: "no-store" });
       const data = await response.json();
       const panel = document.getElementById("appearancesPanel");
       const heading = currentMode === "upload" ? " visits" : " appearances";
-      panel.innerHTML = "<h3>" + data.name + heading + "</h3>";
+      panel.innerHTML = "";
+      const title = document.createElement("h3");
+      title.textContent = data.name + heading;
+      panel.appendChild(title);
 
       for (const item of data.appearances) {
         const btn = document.createElement("button");
@@ -667,6 +749,34 @@
         btn.onclick = function () { jumpTo(item.clip_seconds); };
         panel.appendChild(btn);
       }
+
+      const row = document.createElement("div");
+      row.className = "promote-row";
+      if (data.kind === "unknown") {
+        const input = document.createElement("input");
+        input.id = "promoteNameInput";
+        input.className = "promote-input";
+        input.type = "text";
+        input.placeholder = "Name as Known...";
+        input.onkeydown = function (evt) { if (evt.key === "Enter") promotePerson(data.id); };
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.textContent = "Save as Known";
+        saveBtn.onclick = function () { promotePerson(data.id); };
+        row.appendChild(input);
+        row.appendChild(saveBtn);
+      } else {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger-btn";
+        delBtn.textContent = "Remove from Known";
+        delBtn.onclick = function () { removeKnownPerson(data.id); };
+        row.appendChild(delBtn);
+      }
+      const msg = document.createElement("span");
+      msg.id = "promoteMsg";
+      row.appendChild(msg);
+      panel.appendChild(row);
     }
 
     function jumpTo(clipSeconds) {
@@ -763,7 +873,7 @@
       } else {
         document.getElementById("modeBadge").textContent = "RTSP / Live Mode (" + currentSource + ")";
         document.getElementById("uploadSection").classList.add("hidden");
-        document.getElementById("filterRow").classList.add("hidden");
+        document.getElementById("filterRow").classList.remove("hidden");
         document.getElementById("liveSection").classList.remove("hidden");
         document.getElementById("liveStream").src = "/live?t=" + Date.now();
         document.getElementById("clipPlayer").src = "/clip?t=" + Date.now();
@@ -788,6 +898,7 @@
         return;
       }
       await enterMode(data.mode, data.source);
+      if (typeof data.known_count === "number") updateKnownCounts(data.known_count, data.known_folder);
     }
 
     function startSelectedLive() {
@@ -802,12 +913,17 @@
     async function initPage() {
       let mode = "choose";
       let source = "rtsp://localhost:8554/cam1";
+      let knownCount = 0;
+      let knownFolder = "known";
       try {
         const res = await fetch("/api/mode", { cache: "no-store" });
         const data = await res.json();
         mode = data.mode || "choose";
         if (data.source) source = data.source;
+        if (typeof data.known_count === "number") knownCount = data.known_count;
+        if (data.known_folder) knownFolder = data.known_folder;
       } catch (e) {}
+      updateKnownCounts(knownCount, knownFolder);
       await enterMode(mode, source);
     }
 

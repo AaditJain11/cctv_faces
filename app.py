@@ -79,6 +79,14 @@ MATCH_MARGIN = 0.05
 # High-confidence single-frame Known match bypasses waiting for multiple votes.
 FAST_KNOWN_SCORE = 0.60
 FAST_KNOWN_MARGIN = 0.10
+# Fractional margin added around promoted face crops so YuNet re-detects them reliably.
+ENROL_CROP_PADDING_RATIO = 0.6
+# Maximum padded face photos saved to known/<name>/ when naming an Unknown.
+MAX_PROMOTE_SAMPLES = 3
+# Minimum side length when padding a fallback thumbnail for known/<name>/.
+MIN_PADDED_ENROL_PIXELS = 80
+# Maximum allowed character length for a Known person name.
+MAX_KNOWN_NAME_LENGTH = 50
 
 # --- Tracking ---
 TRACK_IOU_MIN = 0.3
@@ -201,6 +209,7 @@ mode_lock = threading.Lock()
 live_stop_event = None
 live_thread = None
 status_lock = threading.Lock()
+pending_live_updates = []
 live_status = {"state": "idle", "source": VIDEO_SOURCE, "error": ""}
 upload_status = {"state": "idle", "progress": 0.0, "display_name": "", "duration": 0.0, "error": ""}
 
@@ -295,17 +304,12 @@ def enroll_known_person(person_name, person_dir, detector, recognizer):
 
 def sync_known_people_to_db(known_folder, detector, recognizer):
     """Store new known/ people into SQLite once and return all known face fingerprints."""
-    if not os.path.isdir(known_folder):
-        print(f"Error: '{known_folder}/' folder not found.")
-        raise SystemExit(1)
+    os.makedirs(known_folder, exist_ok=True)
     for person_name in sorted(os.listdir(known_folder)):
         person_dir = os.path.join(known_folder, person_name)
         if os.path.isdir(person_dir) and db.get_person_by_name(DB_PATH, person_name) is None:
             enroll_known_person(person_name, person_dir, detector, recognizer)
     known_people = db.load_fingerprints_by_kind(DB_PATH, "known", source="face")
-    if not known_people:
-        print(f"Error: '{known_folder}/' is empty or has no readable face photos.")
-        raise SystemExit(1)
     print(f"Loaded {len(known_people)} known fingerprint(s) from database.")
     return known_people
 
@@ -1383,6 +1387,8 @@ def setup_video_state(source, stop_event=None):
     """Load models, database fingerprints, and start the background frame reader."""
     global latest_raw_frame, stream_ended
     stream_ended, latest_raw_frame = False, None
+    with status_lock:
+        pending_live_updates.clear()
     set_live_status(state="connecting", source=source, error="")
     ensure_data_folders(); db.init_db(DB_PATH)
     detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
@@ -1437,14 +1443,14 @@ def video_loop(source, stop_event=None):
         raw_count += 1
         clip_seconds = (time.time() - stream_start) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start)
         if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
+            apply_live_updates(known_people, unknown_people, unknown_clothes, tracks)
             handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds)
             last_merge = run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks)
             last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
         else:
             draw_cached_tracks(frame, tracks)
         fps_count, window_start, fps = report_fps(fps_count + 1, window_start, fps)
-        draw_fps(frame, fps)
-        update_latest_jpeg(frame)
+        draw_fps(frame, fps); update_latest_jpeg(frame)
 
 def generate_live_frames():
     """Yield multipart JPEG frames continuously while live mode is active."""
@@ -1669,14 +1675,112 @@ def live_stream():
         return jsonify({"error": "Live stream is only available in live mode."}), 404
     return Response(generate_live_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
+def count_known_folders():
+    """Return how many enrolled person folders currently exist inside KNOWN_FOLDER."""
+    if not os.path.isdir(KNOWN_FOLDER):
+        return 0
+    return sum(1 for name in os.listdir(KNOWN_FOLDER) if os.path.isdir(os.path.join(KNOWN_FOLDER, name)))
+
+def validate_known_name(raw_name):
+    """Validate and sanitize a person name for folder creation and SQLite storage."""
+    clean = (raw_name or "").strip()
+    if not clean or len(clean) > MAX_KNOWN_NAME_LENGTH:
+        return None, f"Name must be 1 to {MAX_KNOWN_NAME_LENGTH} characters."
+    if "/" in clean or "\\" in clean or ".." in clean or clean in (".", ".."):
+        return None, "Name cannot contain slashes or '..'."
+    if clean.lower() == "unknown" or clean.lower().startswith("unknown "):
+        return None, "Please pick a real name instead of 'Unknown'."
+    return clean, None
+
+def save_padded_face(frame, face, out_path):
+    """Save a padded crop around face from frame to out_path and return True on success."""
+    fh, fw = frame.shape[:2]
+    x, y, w, h = float(face[0]), float(face[1]), float(face[2]), float(face[3])
+    px, py = int(w * ENROL_CROP_PADDING_RATIO), int(h * ENROL_CROP_PADDING_RATIO)
+    crop = frame[max(0, int(y) - py):min(fh, int(y + h) + py), max(0, int(x) - px):min(fw, int(x + w) + px)]
+    return crop.size > 0 and cv2.imwrite(out_path, crop)
+
+def find_matching_face_in_frame(frame, detector, recognizer, face_vectors):
+    """Return the detected face in frame best matching face_vectors, or None."""
+    detected = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    if not detected:
+        return None
+    if not face_vectors and len(detected) == 1:
+        return detected[0]
+    best_face, best_score = None, -1.0
+    for face in detected:
+        fp = faces.make_fingerprint(recognizer, frame, face)
+        score = max((faces.cosine_score(fp, vec) for vec in face_vectors), default=0.0)
+        if score > best_score:
+            best_face, best_score = face, score
+    return best_face if best_score >= UNKNOWN_MATCH_THRESHOLD else None
+
+def save_fallback_enrol_crop(crop_rel_path, out_path):
+    """Pad a tight saved face thumbnail so YuNet can re-detect it inside known/."""
+    if not crop_rel_path:
+        return False
+    img = cv2.imread(os.path.join(DATA_FOLDER, crop_rel_path))
+    if img is None or img.size == 0:
+        return False
+    pad = max(img.shape[0], img.shape[1], MIN_PADDED_ENROL_PIXELS) // 2
+    padded = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    return cv2.imwrite(out_path, padded)
+
+def save_promoted_photos(person_id, clean_name, face_vectors, crop_path):
+    """Save up to MAX_PROMOTE_SAMPLES padded face photos into known/<clean_name>/."""
+    person_dir = os.path.join(KNOWN_FOLDER, clean_name)
+    os.makedirs(person_dir, exist_ok=True)
+    next_idx = len([f for f in os.listdir(person_dir) if f.lower().endswith(".jpg")]) + 1
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    saved = 0
+    for _, _, frame_rel in db.list_appearances(DB_PATH, person_id):
+        if saved >= MAX_PROMOTE_SAMPLES:
+            break
+        frame = cv2.imread(os.path.join(DATA_FOLDER, frame_rel)) if frame_rel else None
+        face = find_matching_face_in_frame(frame, detector, recognizer, face_vectors) if frame is not None else None
+        if face is not None and save_padded_face(frame, face, os.path.join(person_dir, f"sample_{next_idx + saved}.jpg")):
+            saved += 1
+    if saved == 0:
+        save_fallback_enrol_crop(crop_path, os.path.join(person_dir, f"sample_{next_idx}.jpg"))
+
+def queue_live_update(action, drop_id, keep_id, name):
+    """Enqueue an in-memory promotion or removal for the running live loop."""
+    with status_lock:
+        pending_live_updates.append((action, drop_id, keep_id, name))
+
+def apply_live_promotion(drop_id, keep_id, new_name, known_people, unknown_people, unknown_clothes, tracks):
+    """Move an Unknown's embeddings and active tracks into known_people in memory."""
+    moved = [(keep_id, new_name, vec) for pid, _, vec in unknown_people if pid == drop_id]
+    known_people.extend(moved)
+    unknown_people[:] = [item for item in unknown_people if item[0] != drop_id]
+    unknown_clothes[:] = [item for item in unknown_clothes if item[0] != drop_id]
+    for track in tracks:
+        if track["person_id"] == drop_id:
+            track["person_id"], track["person_name"], track["is_known"] = keep_id, new_name, True
+
+def apply_live_updates(known_people, unknown_people, unknown_clothes, tracks):
+    """Drain queued promotion/removal updates inside the live video loop thread."""
+    with status_lock:
+        items = list(pending_live_updates)
+        pending_live_updates.clear()
+    for action, drop_id, keep_id, name in items:
+        if action == "promote":
+            apply_live_promotion(drop_id, keep_id, name, known_people, unknown_people, unknown_clothes, tracks)
+        elif action == "remove_known":
+            known_people[:] = [item for item in known_people if item[0] != drop_id]
+            for track in tracks:
+                if track["person_id"] == drop_id:
+                    reset_track_identity(track)
+
 @web_app.route("/api/mode", methods=["GET", "POST"])
 def api_mode():
     """Get or switch the active server mode ('choose', 'live', or 'upload')."""
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         payload, code = activate_mode(data.get("mode", ""), data.get("source"))
+        payload.update({"known_folder": KNOWN_FOLDER, "known_count": count_known_folders()})
         return jsonify(payload), code
-    return jsonify({"mode": active_mode, "source": get_live_status()["source"]})
+    return jsonify({"mode": active_mode, "source": get_live_status()["source"], "known_folder": KNOWN_FOLDER, "known_count": count_known_folders()})
 
 @web_app.route("/api/live_status")
 def api_live_status():
@@ -1711,6 +1815,42 @@ def api_person_detail(person_id):
     apps = [{"id": aid, "clip_seconds": sec, "frame_path": fp} for aid, sec, fp in db.list_appearances(DB_PATH, person_id)]
     return jsonify({"id": person_row[0], "name": person_row[1], "kind": person_row[2], "crop_path": person_row[3], "clothes_crop_path": person_row[4], "appearances": apps})
 
+@web_app.route("/api/people/<int:person_id>/name", methods=["POST"])
+def api_name_unknown(person_id):
+    """Promote an Unknown person to Known, save padded crops to known/, and sync live state."""
+    if active_mode == "upload" and get_upload_status()["state"] in ("converting", "analysing"):
+        return jsonify({"error": "Wait for video analysis to finish first."}), 409
+    clean_name, err = validate_known_name((request.get_json(silent=True) or {}).get("name"))
+    if err is not None:
+        return jsonify({"error": err}), 400
+    person = db.get_person_by_id(DB_PATH, person_id)
+    if person is None:
+        return jsonify({"error": "Person not found."}), 404
+    if person[2] != "unknown":
+        return jsonify({"error": "Only Unknown cards can be promoted here."}), 400
+    face_vectors = db.load_person_fingerprints(DB_PATH, person_id, "face")
+    save_promoted_photos(person_id, clean_name, face_vectors, person[3])
+    existing = db.get_known_by_name(DB_PATH, clean_name)
+    target_id = existing[0] if existing else person_id
+    db.merge_people(DB_PATH, target_id, person_id) if existing else db.promote_unknown_to_known(DB_PATH, person_id, clean_name)
+    if active_mode == "live":
+        queue_live_update("promote", person_id, target_id, clean_name)
+    return jsonify({"ok": True, "id": target_id, "name": clean_name, "kind": "known", "known_count": count_known_folders()})
+
+@web_app.route("/api/people/<int:person_id>/known", methods=["DELETE"])
+def api_remove_known(person_id):
+    """Remove a Known person from known/<name>/ and SQLite."""
+    if active_mode == "upload" and get_upload_status()["state"] in ("converting", "analysing"):
+        return jsonify({"error": "Wait for video analysis to finish first."}), 409
+    person = db.get_person_by_id(DB_PATH, person_id)
+    if person is None or person[2] != "known":
+        return jsonify({"error": "Known person not found."}), 404
+    shutil.rmtree(os.path.join(KNOWN_FOLDER, person[1]), ignore_errors=True)
+    db.delete_person(DB_PATH, person_id)
+    if active_mode == "live":
+        queue_live_update("remove_known", person_id, person_id, person[1])
+    return jsonify({"ok": True, "known_count": count_known_folders()})
+
 @web_app.route("/clip")
 def serve_clip():
     """Serve the active video clip with range support so seeking works in browsers."""
@@ -1732,7 +1872,14 @@ def start_server(mode="choose"):
     print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
     web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
 
+def parse_known_arg(argv):
+    """Override KNOWN_FOLDER when --known <folder> is passed on the command line."""
+    global KNOWN_FOLDER
+    if "--known" in argv and len(argv) > argv.index("--known") + 1:
+        KNOWN_FOLDER = argv[argv.index("--known") + 1]
+
 if __name__ == "__main__":
+    parse_known_arg(sys.argv)
     if "--reset" in sys.argv:
         for folder in (LIVE_DATA_DIR, UPLOAD_DATA_DIR):
             set_active_data_dir(folder); db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
@@ -1743,7 +1890,7 @@ if __name__ == "__main__":
         clip, _, _, confirm_n = parse_measure_args(sys.argv)
         run_review(clip, confirm_n)
     elif "--help" in sys.argv or "-h" in sys.argv:
-        print("Usage: python app.py [--live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]]")
+        print("Usage: python app.py [--live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]] [--known <folder>]")
     elif "--live" in sys.argv:
         start_server("live")
     elif "--upload" in sys.argv:

@@ -108,9 +108,16 @@ python app.py --live
 
 Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 
+### Interactive Enrolment (New Datasets)
+1. Start with an empty folder (e.g. `python app.py --known known_new`) or your existing `known/`.
+2. On the first run, every detected person is saved as **Unknown** (`Unknown 1`, `Unknown 2`, ...).
+3. Click any Unknown card in the gallery, type their name, and click **Save as Known**—up to `3` padded face crops are saved into `<known_folder>/<name>/` (and live mode updates immediately).
+4. On every later upload or stream, those named people are automatically recognized as **Known**, while everyone else remains **Unknown**. Click any Known card and choose **Remove from Known** to delete them.
+
 ### Reset & Measurement
 * **Show CLI usage:** `python app.py --help`
-* **Reset live database and saved images (keeps `known/`):** `python app.py --reset`
+* **Use a separate Known folder:** `python app.py --known known_new`
+* **Reset `data/` and `data_upload/` databases and saved images (keeps `known/`):** `python app.py --reset`
 * **Measure crowd/eye-GT metrics on ChokePoint:** `python app.py --measure --clip test.mp4` (or `--clip test_crowd.mp4`, `--clip test2.mp4`)
 
 ## 5. Constants in `app.py`
@@ -131,6 +138,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | | `GOOD_DETECT_SCORE`, `GOOD_FACE_PIXELS`, `GOOD_NOSE_OFFSET_RATIO` | `0.9`, `60`, `0.25` | Strict gate required for Unknown cards and saved fingerprints |
 | | `RELAXED_DETECT_SCORE`, `RELAXED_FACE_PIXELS`, `RELAXED_NOSE_OFFSET_RATIO` | `0.80`, `44`, `0.40` | Relaxed gate usable only for Known-person matching |
 | | `FAST_KNOWN_SCORE`, `FAST_KNOWN_MARGIN` | `0.60`, `0.10` | Single-frame high-confidence Known fast-path thresholds |
+| | `ENROL_CROP_PADDING_RATIO`, `MAX_PROMOTE_SAMPLES`, `MIN_PADDED_ENROL_PIXELS`, `MAX_KNOWN_NAME_LENGTH` | `0.6`, `3`, `80`, `50` | Padded crop margin, max samples, min pad pixels, and max Known name length |
 | | `VOTE_AGREE_MIN`, `REVERIFY_EVERY`, `REVERIFY_MIN`, `REVERIFY_FAILS_NEEDED` | `0.5`, `15`, `0.25`, `2` | Vote agreement gate and periodic re-verification reset thresholds |
 | | `CONFIRM_GOOD_FACES`, `MAX_FINGERPRINTS_PER_FRAME` | `5`, `4` | Strict faces to save a new Unknown; per-frame SFace budget |
 | | `MATCH_THRESHOLD`, `MATCH_MARGIN` | `0.45`, `0.05` | Minimum cosine score and runner-up margin to call a face Known |

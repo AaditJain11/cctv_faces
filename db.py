@@ -55,6 +55,51 @@ def get_person_by_name(db_path, person_name):
     conn.close()
     return row
 
+def get_person_by_id(db_path, person_id):
+    """Return (id, name, kind, crop_path, clothes_crop_path) for person_id, or None."""
+    conn = open_connection(db_path)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, name, kind, crop_path, COALESCE(clothes_crop_path, '') FROM people WHERE id = ?", (person_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row
+
+def get_known_by_name(db_path, person_name):
+    """Return (id, name, kind, crop_path) for an existing Known person, or None."""
+    conn = open_connection(db_path)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, name, kind, crop_path FROM people WHERE name = ? AND kind = 'known'", (person_name,))
+    row = cursor.fetchone()
+    conn.close()
+    return row
+
+def load_person_fingerprints(db_path, person_id, source="face"):
+    """Return list of float32 vectors stored for one person_id and source."""
+    conn = open_connection(db_path)
+    rows = conn.cursor().execute("SELECT vector FROM fingerprints WHERE person_id = ? AND source = ?", (person_id, source)).fetchall()
+    conn.close()
+    return [np.frombuffer(vec, dtype=np.float32).copy() for (vec,) in rows]
+
+def promote_unknown_to_known(db_path, person_id, new_name):
+    """Promote an Unknown row in SQLite to Known with new_name."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    cur.execute("UPDATE people SET name = ?, kind = 'known' WHERE id = ? AND kind = 'unknown'", (new_name, person_id))
+    cur.execute("DELETE FROM fingerprints WHERE person_id = ? AND source != 'face'", (person_id,))
+    conn.commit()
+    conn.close()
+
+def delete_person(db_path, person_id):
+    """Remove a person and all of their fingerprints, appearances, and pairs."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM fingerprints WHERE person_id = ?", (person_id,))
+    cur.execute("DELETE FROM appearances WHERE person_id = ?", (person_id,))
+    cur.execute("DELETE FROM seen_together WHERE person_a = ? OR person_b = ?", (person_id, person_id))
+    cur.execute("DELETE FROM people WHERE id = ?", (person_id,))
+    conn.commit()
+    conn.close()
+
 def add_person(db_path, person_name, kind, crop_path, clothes_crop_path=""):
     """Insert a new person row and return its new integer id."""
     conn = open_connection(db_path)
