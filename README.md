@@ -146,7 +146,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | **Tracking** | `ANALYSE_EVERY_N_FRAMES`, `TRACK_MAX_MISSED_FRAMES` | `3`, `15` | Analyse every Nth frame; raw-frame absence budget (~0.5s at 30 FPS) |
 | | `TRACK_IOU_MIN`, `TRACK_MIN_HITS`, `OVERLAP_SKIP_IOU` | `0.3`, `2`, `0.2` | IoU gate, min hits before drawing/deciding, and overlap skip gate |
 | | `TRACK_CENTRE_DISTANCE`, `TRACK_SIZE_RATIO_MIN`, `TRACK_SIZE_RATIO_MAX` | `0.75`, `0.6`, `1.6` | Centre-distance and size-ratio fallback when IoU < `TRACK_IOU_MIN` |
-| | `VOTES_NEEDED`, `NEW_APPEARANCE_GAP_SECONDS` | `3`, `5` | Good frames averaged before deciding; gap before logging a new appearance |
+| | `KNOWN_VOTES_NEEDED`, `UNKNOWN_VOTES_NEEDED`, `NEW_APPEARANCE_GAP_SECONDS` | `2`, `3`, `5` | Usable/strict votes averaged before deciding; gap before logging a new appearance |
 | **Unknown people** | `UNKNOWN_MATCH_THRESHOLD` | `0.42` | Cosine score needed to rejoin an existing Unknown person |
 | | `MERGE_EVERY_SECONDS`, `MERGE_THRESHOLD` | `30`, `0.60` | Periodic Unknown gallery cleanup interval and cosine merge gate |
 | | `MAX_UNKNOWN_FINGERPRINTS`, `NEW_LOOK_BELOW` | `5`, `0.80` | Max saved face looks per Unknown; adds a new look when best score < 0.80 |
@@ -163,10 +163,10 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 | Step | Change | Why it helps | Measured FPS |
 | --- | --- | --- | --- |
 | 0 | Baseline: every frame at full `800x600` size | Starting point | ~8–16 FPS (with RTSP drops) |
-| 1 | Shrink frames (`DETECTION_SCALE = 0.5`) before detecting | Fewer pixels for YuNet | Included below |
+| 1 | *(Historical Stage S8)* Shrink frames (`DETECTION_SCALE = 0.5`) — later removed in S14a/b (R1 replaces with `DETECT_MAX_WIDTH`) | Fewer pixels for YuNet | Included below |
 | 2 | Detect only every 3rd frame (`ANALYSE_EVERY_N_FRAMES = 3`) | Reuses boxes on 2 of 3 frames | Included below |
 | 3 | Read frames in a separate thread (`read_frames_loop`) | Keeps RTSP buffer clear | Included below |
-| 4 | Reuse nearby labels (`REUSE_LABEL_MAX_PIXELS = 25`) | Skips SFace on steady faces | **~15–18 FPS active / ~30 FPS idle** (0 RTSP drops) |
+| 4 | *(Historical Stage S8)* Reuse nearby labels (`REUSE_LABEL_MAX_PIXELS = 25`) — replaced in S10b/S14b by persistent IoU tracking + `REVERIFY_EVERY = 15` | Skips SFace on steady faces | **~15–18 FPS active / ~30 FPS idle** (0 RTSP drops) |
 
 ## 7. Accuracy & Measurement Tables
 
@@ -252,7 +252,7 @@ Streamed `test_crowd3.mp4` (`80.6s`, 3x `P2E_S5_C1.1`) in a continuous `-re -str
 | `test_crowd.mp4` (`P2E_S5_C1`) | _Not measured (no `P2E_S5_C1` cropped GT in `P2E.tar.xz`)_ | — | — | — |
 
 ## 8. Known Limitations
-* **Recall vs. precision trade-off:** Requiring `VOTES_NEEDED = 3` and `GOOD_FACE_PIXELS = 60` cuts false alarms to nearly zero but skips distant or fast-turning faces (`52.3%` recall on `test.mp4`, `43.0%` on `test2.mp4`).
+* **Recall vs. precision trade-off:** Requiring `KNOWN_VOTES_NEEDED = 2` / `UNKNOWN_VOTES_NEEDED = 3` (`CONFIRM_GOOD_FACES = 5`) and `GOOD_FACE_PIXELS = 60` cuts false alarms to nearly zero but skips distant or fast-turning faces (`52.3%` recall on `test.mp4`, `43.0%` on `test2.mp4`).
 * **Clothes cue scope:** HSV torso matching only helps when an Unknown person returns in the same outfit within `CLOTHES_MEMORY_SECONDS` (`120`s), and can mis-link two strangers wearing similar solid-colored tops.
 * **Single-camera CPU prototype:** Runs one camera stream at a time in Flask/OpenCV without GPU acceleration or authentication.
 * **RTSP timestamp estimation:** Clip jump timestamps in RTSP mode are estimated from elapsed wall-clock time since `app.py` connected, so starting FFmpeg and `app.py` out of sync shifts jump points slightly.

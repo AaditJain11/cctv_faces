@@ -218,17 +218,27 @@ status_lock = threading.Lock()
 pending_live_updates = []
 live_status = {"state": "idle", "source": VIDEO_SOURCE, "error": ""}
 _prof = None
+health_every_override = None
+_psutil_proc = None
 
 def prof_add(stage, seconds):
     """Accumulate elapsed seconds for stage when --profile is active."""
     if _prof is not None and seconds > 0.0:
         _prof[stage] += seconds
 
+def prof_inc(key, amount=1):
+    """Increment an integer counter inside _prof when --profile is active."""
+    if _prof is not None:
+        _prof[key] += amount
+
 def new_profile_stats():
-    """Return a zeroed dictionary of R0 stage timers in seconds."""
+    """Return a zeroed dictionary of R0/R0b stage timers and call counters."""
     return {
         "decode": 0.0, "motion": 0.0, "detect": 0.0, "track": 0.0,
         "fingerprint": 0.0, "clothes": 0.0, "draw": 0.0, "JPEG": 0.0, "database": 0.0,
+        "fp_vote_calls": 0, "fp_vote_s": 0.0, "fp_reverify_calls": 0, "fp_reverify_s": 0.0,
+        "fp_clothes_calls": 0, "fp_clothes_s": 0.0, "fp_enrol_calls": 0, "fp_enrol_s": 0.0,
+        "db_conns": 0, "db_commits": 0,
     }
 upload_status = {"state": "idle", "progress": 0.0, "display_name": "", "duration": 0.0, "error": ""}
 
@@ -312,12 +322,13 @@ def enroll_known_person(person_name, person_dir, detector, recognizer):
             continue
         found_faces = faces.detect_faces(detector, image, MIN_FACE_PIXELS)
         if found_faces:
-            samples.append((image, found_faces[0], faces.make_fingerprint(recognizer, image, found_faces[0])))
+            t_fp = time.perf_counter(); fp = faces.make_fingerprint(recognizer, image, found_faces[0])
+            prof_add("fp_enrol_s", time.perf_counter() - t_fp); prof_inc("fp_enrol_calls")
+            samples.append((image, found_faces[0], fp))
     if not samples:
         return
     person_id = db.add_person(DB_PATH, person_name, "known", "")
-    crop_path = save_face_crop(samples[0][0], samples[0][1], person_id)
-    db.update_person_crop(DB_PATH, person_id, crop_path)
+    db.update_person_crop(DB_PATH, person_id, save_face_crop(samples[0][0], samples[0][1], person_id))
     for _, _, fingerprint in samples:
         db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
 
@@ -381,7 +392,7 @@ def maybe_add_unknown_fingerprint(person_id, person_name, fingerprint, score, un
     if score < NEW_LOOK_BELOW and count_person_fingerprints(person_id, unknown_people) < MAX_UNKNOWN_FINGERPRINTS:
         t0 = time.perf_counter()
         db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
-        prof_add("database", time.perf_counter() - t0)
+        prof_add("database", time.perf_counter() - t0); prof_inc("db_conns"); prof_inc("db_commits")
         unknown_people.append((person_id, person_name, fingerprint))
 
 def maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes):
@@ -391,7 +402,7 @@ def maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknow
     if count_person_fingerprints(person_id, unknown_clothes) < MAX_CLOTHES_FINGERPRINTS:
         t0 = time.perf_counter()
         db.add_fingerprint(DB_PATH, person_id, clothes_vector, source="clothes")
-        prof_add("database", time.perf_counter() - t0)
+        prof_add("database", time.perf_counter() - t0); prof_inc("db_conns"); prof_inc("db_commits")
         unknown_clothes.append((person_id, person_name, clothes_vector))
 
 def match_unknown_by_clothes(averaged_face, averaged_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds):
@@ -416,13 +427,13 @@ def record_new_unknown(frame, face, fingerprint, clothes_vector, unknown_people,
     t0 = time.perf_counter()
     person_name = f"Unknown {db.next_unknown_number(DB_PATH)}"
     person_id = db.add_person(DB_PATH, person_name, "unknown", "")
-    prof_add("database", time.perf_counter() - t0)
+    prof_add("database", time.perf_counter() - t0); prof_inc("db_conns", 2); prof_inc("db_commits", 1)
     face_crop, clothes_crop = save_face_crop(frame, face, person_id), save_clothes_crop(frame, face, person_id)
     t1 = time.perf_counter()
     db.update_person_crop(DB_PATH, person_id, face_crop)
     db.update_person_clothes_crop(DB_PATH, person_id, clothes_crop)
     db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
-    prof_add("database", time.perf_counter() - t1)
+    prof_add("database", time.perf_counter() - t1); prof_inc("db_conns", 3); prof_inc("db_commits", 3)
     unknown_people.append((person_id, person_name, fingerprint))
     maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes)
     print(f"New person saved: {person_name}")
@@ -435,7 +446,7 @@ def maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen
         frame_path = save_full_frame(frame, person_id, clip_seconds)
         t0 = time.perf_counter()
         db.add_appearance(DB_PATH, person_id, clip_seconds, frame_path)
-        prof_add("database", time.perf_counter() - t0)
+        prof_add("database", time.perf_counter() - t0); prof_inc("db_conns"); prof_inc("db_commits")
         print(f"Saved appearance: {person_name} at {clip_seconds:.1f}s")
     last_seen_seconds[person_id] = clip_seconds
 
@@ -591,7 +602,9 @@ def vote_agrees(fingerprint, votes):
 
 def collect_track_votes(frame, face, track, recognizer, is_strict, use_clothes):
     """Append agreeing usable fingerprint to known_votes and strict-only to strict_votes."""
+    t_fp = time.perf_counter()
     fingerprint = faces.make_fingerprint(recognizer, frame, face)
+    prof_add("fp_vote_s", time.perf_counter() - t_fp); prof_inc("fp_vote_calls")
     if vote_agrees(fingerprint, track["known_votes"]):
         track["known_votes"].append(fingerprint)
     if not is_strict:
@@ -601,7 +614,8 @@ def collect_track_votes(frame, face, track, recognizer, is_strict, use_clothes):
     if use_clothes and len(track["clothes_fingerprints"]) < MAX_CLOTHES_FINGERPRINTS:
         t0 = time.perf_counter()
         clothes_vector = faces.clothes_fingerprint(frame, face, MIN_TORSO_PIXELS)
-        prof_add("clothes", time.perf_counter() - t0)
+        dt = time.perf_counter() - t0
+        prof_add("clothes", dt); prof_add("fp_clothes_s", dt); prof_inc("fp_clothes_calls")
         if clothes_vector is not None:
             track["clothes_fingerprints"].append(clothes_vector)
 
@@ -650,7 +664,10 @@ def maybe_reverify_track(frame, face, track, recognizer, known_people, unknown_p
     if track["decided_frames"] % REVERIFY_EVERY != 0:
         return
     pool = known_people if track["is_known"] else unknown_people
-    score = best_score_for_person(faces.make_fingerprint(recognizer, frame, face), track["person_id"], pool)
+    t_fp = time.perf_counter()
+    fp = faces.make_fingerprint(recognizer, frame, face)
+    prof_add("fp_reverify_s", time.perf_counter() - t_fp); prof_inc("fp_reverify_calls")
+    score = best_score_for_person(fp, track["person_id"], pool)
     if score < REVERIFY_MIN:
         track["reverify_fails"] += 1
         if track["reverify_fails"] >= REVERIFY_FAILS_NEEDED:
@@ -685,6 +702,7 @@ def record_seen_together(tracks, matched_indices):
     for idx_a in range(len(active_ids)):
         for idx_b in range(idx_a + 1, len(active_ids)):
             db.add_seen_together(DB_PATH, active_ids[idx_a], active_ids[idx_b])
+            prof_inc("db_conns"); prof_inc("db_commits")
     prof_add("database", time.perf_counter() - t0)
 
 def average_unknown_vectors(unknown_people):
@@ -714,7 +732,7 @@ def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clo
         return False
     t0 = time.perf_counter()
     db.merge_people(DB_PATH, keep_id, drop_id)
-    prof_add("database", time.perf_counter() - t0)
+    prof_add("database", time.perf_counter() - t0); prof_inc("db_conns"); prof_inc("db_commits")
     apply_merge_in_memory(keep_id, keep_name, drop_id, unknown_people, unknown_clothes, tracks)
     print(f"Merged {drop_name} into {keep_name} (score={score:.2f})")
     return True
@@ -723,7 +741,7 @@ def maybe_merge_unknowns(unknown_people, unknown_clothes, tracks):
     """Merge similar Unknown cards never seen together and return [(keep_name, drop_name)]."""
     t0 = time.perf_counter()
     seen_pairs = db.list_seen_together(DB_PATH)
-    prof_add("database", time.perf_counter() - t0)
+    prof_add("database", time.perf_counter() - t0); prof_inc("db_conns")
     avgs, dropped, merges = average_unknown_vectors(unknown_people), set(), []
     for i, keep_item in enumerate(avgs):
         if keep_item[0] in dropped:
@@ -1474,16 +1492,28 @@ def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes
         return clip_seconds
     return last_merge
 
+def read_cpu_core_pct():
+    """Return process CPU usage as % of one core via psutil when enabled, else None."""
+    global _psutil_proc
+    if health_every_override is None:
+        return None
+    if _psutil_proc is None:
+        import psutil
+        _psutil_proc = psutil.Process()
+        _psutil_proc.cpu_percent()
+    return _psutil_proc.cpu_percent()
+
 def maybe_print_health(start_t, last_h, h_count, frame_t, tracks):
-    """Print live-run health every STATS_EVERY_SECONDS and return (last_h, h_count)."""
-    now = time.time()
-    if now - last_h < STATS_EVERY_SECONDS:
+    """Print live-run health every STATS_EVERY_SECONDS (or --health-every) and return (last_h, h_count)."""
+    now, interval = time.time(), (health_every_override or STATS_EVERY_SECONDS)
+    if now - last_h < interval:
         return last_h, h_count
     with raw_frame_lock:
         newest_t = latest_raw_time
     lag = max(0.0, newest_t - frame_t)
-    cards = len(db.list_people(DB_PATH))
-    print(f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={h_count / (now - last_h):.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}")
+    cards, cpu_pct = len(db.list_people(DB_PATH)), read_cpu_core_pct()
+    extra = f" | cpu_core={cpu_pct:.1f}%" if cpu_pct is not None else ""
+    print(f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={h_count / (now - last_h):.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}{extra}")
     return now, 0
 
 def video_loop(source, stop_event=None):
@@ -1950,8 +1980,11 @@ def extract_opencv_build_lines():
     return selected
 
 def print_profile_env():
-    """Print CPU model, core count, cv2.getNumThreads(), and OpenCV build lines."""
-    print(f"CPU: {get_cpu_model()} | Cores: {os.cpu_count()} | cv2.getNumThreads(): {cv2.getNumThreads()}")
+    """Print CPU model, clock speed, core count, cv2.getNumThreads(), and OpenCV build lines."""
+    import psutil
+    freq = psutil.cpu_freq()
+    freq_s = f"{freq.current:.0f}/{freq.max:.0f} MHz" if freq else "unknown"
+    print(f"CPU: {get_cpu_model()} | Clock: {freq_s} | Cores: {os.cpu_count()} | cv2.getNumThreads(): {cv2.getNumThreads()}")
     for line in extract_opencv_build_lines():
         print(line)
 
@@ -1975,21 +2008,30 @@ def run_profile_loop(capture, fps, detector, recognizer, state):
         t_jpg = time.perf_counter(); cv2.imencode(".jpg", frame); prof_add("JPEG", time.perf_counter() - t_jpg)
     return video_frames, analysed_frames
 
+def print_profile_extras(an_n, vid_s):
+    """Print fingerprint call breakdown and SQLite connection/commit counts."""
+    vc, rc = _prof["fp_vote_calls"], _prof["fp_reverify_calls"]
+    cc, ec = _prof["fp_clothes_calls"], _prof["fp_enrol_calls"]
+    sface_n, sface_s = vc + rc, _prof["fp_vote_s"] + _prof["fp_reverify_s"]
+    print(f"Fingerprints: {sface_n / an_n:.2f} SFace calls/af ({sface_n} total, {sface_s * MS_PER_SECOND / max(sface_n, 1):.2f} ms/call)")
+    print(f"  first_vote: {vc} ({_prof['fp_vote_s'] * MS_PER_SECOND:.1f} ms) | reverify: {rc} ({_prof['fp_reverify_s'] * MS_PER_SECOND:.1f} ms) | clothes: {cc} ({_prof['fp_clothes_s'] * MS_PER_SECOND:.1f} ms) | enrolment: {ec} ({_prof['fp_enrol_s'] * MS_PER_SECOND:.1f} ms)")
+    conns, commits = _prof["db_conns"], _prof["db_commits"]
+    print(f"Database: {conns / an_n:.2f} conns/af ({conns / vid_s:.2f}/s, {conns} total) | {commits / an_n:.2f} commits/af ({commits / vid_s:.2f}/s, {commits} total)")
+
 def print_profile_report(clip_path, video_frames, analysed_frames, fps, wall_s):
     """Print average ms per analysed frame and per second of video for every stage."""
-    vid_s = max(video_frames / max(fps, 1.0), 1e-6)
-    an_n = max(analysed_frames, 1)
+    vid_s, an_n = max(video_frames / max(fps, 1.0), 1e-6), max(analysed_frames, 1)
     print(f"\nProfile: {clip_path} | {video_frames} frames @ {fps:.2f} FPS ({vid_s:.2f}s) | {analysed_frames} analysed (every {ANALYSE_EVERY_N_FRAMES})")
     print(f"{'Stage':<14} | {'ms / analysed frame':>19} | {'ms / s of video':>15}")
     print("-" * 55)
     for stage in ("decode", "motion", "detect", "track", "fingerprint", "clothes", "draw", "JPEG", "database"):
         ms = _prof[stage] * MS_PER_SECOND
         print(f"{stage:<14} | {ms / an_n:>19.2f} | {ms / vid_s:>15.2f}")
-    stage_ms = sum(_prof.values()) * MS_PER_SECOND
-    wall_ms_s = wall_s * MS_PER_SECOND / vid_s
+    stage_ms, wall_ms_s = sum(_prof[k] for k in ("decode", "motion", "detect", "track", "fingerprint", "clothes", "draw", "JPEG", "database")) * MS_PER_SECOND, wall_s * MS_PER_SECOND / vid_s
     print("-" * 55)
     print(f"{'Total (stages)':<14} | {stage_ms / an_n:>19.2f} | {stage_ms / vid_s:>15.2f}")
     print(f"{'Total wall CPU':<14} | {wall_s * MS_PER_SECOND / an_n:>19.2f} | {wall_ms_s:>15.2f} ({MS_PER_SECOND / max(wall_ms_s, 1e-6):.2f}x real-time)")
+    print_profile_extras(an_n, vid_s)
 
 def run_profile(clip_name=None):
     """Profile one clip across all 9 R0 stages in a clean temporary directory."""
@@ -2017,10 +2059,12 @@ def parse_profile_clip(argv):
     return argv[idx + 1] if len(argv) > idx + 1 and not argv[idx + 1].startswith("--") else None
 
 def parse_known_arg(argv):
-    """Override KNOWN_FOLDER when --known <folder> is passed on the command line."""
-    global KNOWN_FOLDER
+    """Override KNOWN_FOLDER and health interval when --known or --health-every is passed."""
+    global KNOWN_FOLDER, health_every_override
     if "--known" in argv and len(argv) > argv.index("--known") + 1:
         KNOWN_FOLDER = argv[argv.index("--known") + 1]
+    if "--health-every" in argv and len(argv) > argv.index("--health-every") + 1:
+        health_every_override = float(argv[argv.index("--health-every") + 1])
 
 if __name__ == "__main__":
     parse_known_arg(sys.argv)
