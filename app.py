@@ -71,6 +71,14 @@ MAX_VIDEO_FPS = 120.0
 DETECTOR_MODEL_PATH = os.path.join("models", "face_detection_yunet_2026may.onnx")
 RECOGNIZER_MODEL_PATH = os.path.join("models", "face_recognition_sface_2021dec.onnx")
 DETECT_SCORE = 0.85
+# Maximum width fed to YuNet (INTER_AREA); sources narrower than this are not resized.
+DETECT_MAX_WIDTH = 640
+# Padding ratio around downscaled boxes for full-resolution landmark refinement (0 disables).
+LANDMARK_REFINE_PAD = 0.30
+# Only refine landmarks when downscale factor reaches this threshold (640 from 800 needs none).
+LANDMARK_REFINE_MIN_SCALE = 1.6
+# Number of OpenCV worker threads used for CPU inference (YuNet and SFace).
+DNN_THREADS = 4
 MIN_FACE_PIXELS = 40
 GOOD_DETECT_SCORE = 0.9
 GOOD_FACE_PIXELS = 60
@@ -805,7 +813,7 @@ def step_one_face(frame, face, track, clip_seconds, recognizer, state, fp_allowe
 def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True, hooks=None):
     """Run one shared detect-track-match-prune pipeline step for live, upload, and measure."""
     t0 = time.perf_counter()
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS, DETECT_MAX_WIDTH, LANDMARK_REFINE_PAD, LANDMARK_REFINE_MIN_SCALE)
     detect_dt = time.perf_counter() - t0; prof_add("detect", detect_dt)
     face_tracks, matched_indices, overlapping, fp_allowed = track_assign_step(detected_faces, state["tracks"])
     if hooks and "on_detect" in hooks:
@@ -1012,7 +1020,7 @@ def measure_on_before_prune(ctx, matched_indices):
 def evaluate_baseline_frame(frame, gt_people, frame_index, detector, recognizer, state, stats):
     """Run legacy Step 0 strict-only 3-vote evaluation when --baseline is active."""
     t0 = time.perf_counter()
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS, DETECT_MAX_WIDTH, LANDMARK_REFINE_PAD, LANDMARK_REFINE_MIN_SCALE)
     stats["detect_s"] += time.perf_counter() - t0
     stats["frames"] += 1; stats["detections"] += len(detected_faces)
     if gt_people is not None:
@@ -1293,7 +1301,7 @@ def run_measure(clip_name=None, every_n=None, baseline=False, confirm_n=None):
         raise SystemExit(1)
     print(f"Clip selected: {target_clip}" + (f" (confirm={confirm_n})" if confirm_n else ""))
     check_known_people_db(DB_PATH)
-    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
     eff_n = 1 if baseline and every_n is None else (every_n or ANALYSE_EVERY_N_FRAMES)
     measure_one_mode(detector, recognizer, CLIP_SEQUENCES[target_clip], eff_n, baseline, confirm_n)
 
@@ -1349,7 +1357,7 @@ def run_review(clip_name=None, confirm_n=None):
     target = clip_name or CLIP_FILE
     if target not in CLIP_SEQUENCES:
         raise SystemExit(f"Error: no ChokePoint sequence mapping for '{target}'.")
-    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
     orig_c, orig_dir, temp_dir = CONFIRM_GOOD_FACES, DATA_FOLDER, tempfile.mkdtemp()
     if confirm_n is not None:
         CONFIRM_GOOD_FACES = confirm_n
@@ -1464,7 +1472,7 @@ def setup_video_state(source, stop_event=None):
         pending_live_updates.clear()
     set_live_status(state="connecting", source=source, error="")
     ensure_data_folders(); db.init_db(DB_PATH)
-    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
     known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
     unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="face")
     unknown_clothes = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="clothes")
@@ -1565,7 +1573,7 @@ def run_video_file_loop(capture, fps, total_frames, detector, recognizer, state,
 def process_video_file(path, report_progress=None):
     """Run the full face pipeline over one recorded video file from a clean state."""
     ensure_data_folders(); db.init_db(DB_PATH); db.clear_runtime_data(DB_PATH)
-    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
     known_people = sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer)
     state = {"known": known_people, "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
     capture = open_video(path)
@@ -1787,7 +1795,7 @@ def save_padded_face(frame, face, out_path):
 
 def find_matching_face_in_frame(frame, detector, recognizer, face_vectors):
     """Return the detected face in frame best matching face_vectors, or None."""
-    detected = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
+    detected = faces.detect_faces(detector, frame, MIN_FACE_PIXELS, DETECT_MAX_WIDTH, LANDMARK_REFINE_PAD, LANDMARK_REFINE_MIN_SCALE)
     if not detected:
         return None
     if not face_vectors and len(detected) == 1:
@@ -1816,7 +1824,7 @@ def save_promoted_photos(person_id, clean_name, face_vectors, crop_path):
     person_dir = os.path.join(KNOWN_FOLDER, clean_name)
     os.makedirs(person_dir, exist_ok=True)
     next_idx = len([f for f in os.listdir(person_dir) if f.lower().endswith(".jpg")]) + 1
-    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+    detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
     saved = 0
     for _, _, frame_rel in db.list_appearances(DB_PATH, person_id):
         if saved >= MAX_PROMOTE_SAMPLES:
@@ -2041,7 +2049,7 @@ def run_profile(clip_name=None):
     _prof = new_profile_stats()
     try:
         set_active_data_dir(temp_dir); ensure_data_folders(); db.init_db(DB_PATH)
-        detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+        detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE, DNN_THREADS)
         state = {"known": sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer), "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
         cap = open_video(target); fps = valid_video_fps(cap)
         t_start = time.perf_counter()

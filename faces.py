@@ -2,8 +2,10 @@ import os
 import cv2
 import numpy as np
 
-def load_models(detector_path, recognizer_path, detect_score):
+def load_models(detector_path, recognizer_path, detect_score, dnn_threads=0):
     """Load YuNet and SFace models or stop with a clear message if missing."""
+    if dnn_threads > 0:
+        cv2.setNumThreads(dnn_threads)
     if not os.path.exists(detector_path):
         print(f"Error: face detector model not found at '{detector_path}'.")
         print("Download the YuNet .onnx file into your models/ folder first.")
@@ -18,24 +20,64 @@ def load_models(detector_path, recognizer_path, detect_score):
     recognizer = cv2.FaceRecognizerSF.create(recognizer_path, "")
     return detector, recognizer
 
-def detect_faces(detector, frame, min_face_pixels):
-    """Find all faces in a BGR frame and ignore faces smaller than min_face_pixels."""
-    frame_height, frame_width = frame.shape[:2]
-    detector.setInputSize((frame_width, frame_height))
+def resize_for_detect(frame, max_width):
+    """Shrink frame to at most max_width with INTER_AREA and return (img, sx, sy)."""
+    h, w = frame.shape[:2]
+    if max_width <= 0 or w <= max_width:
+        return frame, 1.0, 1.0
+    small_h = max(1, int(round(h * (max_width / float(w)))))
+    small = cv2.resize(frame, (max_width, small_h), interpolation=cv2.INTER_AREA)
+    return small, w / float(max_width), h / float(small_h)
 
-    _, raw_faces = detector.detect(frame)
+def scale_detection(face, scale_x, scale_y):
+    """Scale detected box and 5 landmarks back to full-frame pixel coordinates."""
+    if scale_x == 1.0 and scale_y == 1.0:
+        return face
+    scaled = face.copy()
+    scaled[0:14:2] *= scale_x
+    scaled[1:14:2] *= scale_y
+    return scaled
+
+def crop_for_refine(frame, face, pad_ratio):
+    """Return (x0, y0, full_res_crop) padded by pad_ratio around face, or (0, 0, None)."""
+    fh, fw = frame.shape[:2]
+    x, y, w, h = float(face[0]), float(face[1]), float(face[2]), float(face[3])
+    px, py = pad_ratio * w, pad_ratio * h
+    x0, y0 = max(0, int(x - px)), max(0, int(y - py))
+    x1, y1 = min(fw, int(x + w + px)), min(fh, int(y + h + py))
+    crop = frame[y0:y1, x0:x1]
+    return (x0, y0, crop) if crop.shape[0] >= 16 and crop.shape[1] >= 16 else (0, 0, None)
+
+def refine_one_face(detector, frame, face, pad_ratio):
+    """Re-detect face inside a padded full-resolution crop to refine 5 landmarks."""
+    x0, y0, crop = crop_for_refine(frame, face, pad_ratio)
+    if crop is None:
+        return face
+    detector.setInputSize((crop.shape[1], crop.shape[0]))
+    _, raw_crop = detector.detect(crop)
+    if raw_crop is None or len(raw_crop) == 0:
+        return face
+    tcx, tcy = float(face[0]) + 0.5 * float(face[2]) - x0, float(face[1]) + 0.5 * float(face[3]) - y0
+    best = min(raw_crop, key=lambda r: (float(r[0]) + 0.5 * float(r[2]) - tcx) ** 2 + (float(r[1]) + 0.5 * float(r[3]) - tcy) ** 2)
+    refined = face.copy()
+    refined[4:14:2] = best[4:14:2] + x0
+    refined[5:14:2] = best[5:14:2] + y0
+    return refined
+
+def detect_faces(detector, frame, min_face_pixels, max_width=0, refine_pad=0.0, refine_min_scale=1.6):
+    """Find faces on an optionally downscaled frame and filter by full-res pixels."""
+    small, sx, sy = resize_for_detect(frame, max_width)
+    detector.setInputSize((small.shape[1], small.shape[0]))
+    _, raw_faces = detector.detect(small)
     if raw_faces is None:
         return []
-
-    kept_faces = []
-    for face in raw_faces:
-        face_width = int(face[2])
-        face_height = int(face[3])
-        if face_width < min_face_pixels or face_height < min_face_pixels:
-            continue
-        kept_faces.append(face)
-
-    return kept_faces
+    need_refine = refine_pad > 0.0 and max(sx, sy) >= refine_min_scale
+    kept = []
+    for raw_face in raw_faces:
+        face = scale_detection(raw_face, sx, sy)
+        if int(face[2]) >= min_face_pixels and int(face[3]) >= min_face_pixels:
+            kept.append(refine_one_face(detector, frame, face, refine_pad) if need_refine else face)
+    return kept
 
 def is_good_face(face, min_score=0.9, min_pixels=60, max_nose_offset=0.25):
     """Return True only when a face is sharp, large enough, and roughly frontal."""
