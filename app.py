@@ -1,5 +1,6 @@
 import math
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,11 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 # Force TCP transport so RTSP frames do not drop or pixelate over UDP.
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
@@ -211,6 +217,19 @@ live_thread = None
 status_lock = threading.Lock()
 pending_live_updates = []
 live_status = {"state": "idle", "source": VIDEO_SOURCE, "error": ""}
+_prof = None
+
+def prof_add(stage, seconds):
+    """Accumulate elapsed seconds for stage when --profile is active."""
+    if _prof is not None and seconds > 0.0:
+        _prof[stage] += seconds
+
+def new_profile_stats():
+    """Return a zeroed dictionary of R0 stage timers in seconds."""
+    return {
+        "decode": 0.0, "motion": 0.0, "detect": 0.0, "track": 0.0,
+        "fingerprint": 0.0, "clothes": 0.0, "draw": 0.0, "JPEG": 0.0, "database": 0.0,
+    }
 upload_status = {"state": "idle", "progress": 0.0, "display_name": "", "duration": 0.0, "error": ""}
 
 def set_active_data_dir(data_dir):
@@ -360,7 +379,9 @@ def count_person_fingerprints(person_id, people_with_ids):
 def maybe_add_unknown_fingerprint(person_id, person_name, fingerprint, score, unknown_people):
     """Save a new-look face fingerprint (below NEW_LOOK_BELOW) for an Unknown up to the limit."""
     if score < NEW_LOOK_BELOW and count_person_fingerprints(person_id, unknown_people) < MAX_UNKNOWN_FINGERPRINTS:
+        t0 = time.perf_counter()
         db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
+        prof_add("database", time.perf_counter() - t0)
         unknown_people.append((person_id, person_name, fingerprint))
 
 def maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes):
@@ -368,7 +389,9 @@ def maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknow
     if clothes_vector is None:
         return
     if count_person_fingerprints(person_id, unknown_clothes) < MAX_CLOTHES_FINGERPRINTS:
+        t0 = time.perf_counter()
         db.add_fingerprint(DB_PATH, person_id, clothes_vector, source="clothes")
+        prof_add("database", time.perf_counter() - t0)
         unknown_clothes.append((person_id, person_name, clothes_vector))
 
 def match_unknown_by_clothes(averaged_face, averaged_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds):
@@ -390,11 +413,16 @@ def match_unknown_by_clothes(averaged_face, averaged_clothes, unknown_people, un
 
 def record_new_unknown(frame, face, fingerprint, clothes_vector, unknown_people, unknown_clothes):
     """Save a never-before-seen Unknown person to SQLite and return (id, name)."""
+    t0 = time.perf_counter()
     person_name = f"Unknown {db.next_unknown_number(DB_PATH)}"
     person_id = db.add_person(DB_PATH, person_name, "unknown", "")
-    db.update_person_crop(DB_PATH, person_id, save_face_crop(frame, face, person_id))
-    db.update_person_clothes_crop(DB_PATH, person_id, save_clothes_crop(frame, face, person_id))
+    prof_add("database", time.perf_counter() - t0)
+    face_crop, clothes_crop = save_face_crop(frame, face, person_id), save_clothes_crop(frame, face, person_id)
+    t1 = time.perf_counter()
+    db.update_person_crop(DB_PATH, person_id, face_crop)
+    db.update_person_clothes_crop(DB_PATH, person_id, clothes_crop)
     db.add_fingerprint(DB_PATH, person_id, fingerprint, source="face")
+    prof_add("database", time.perf_counter() - t1)
     unknown_people.append((person_id, person_name, fingerprint))
     maybe_add_clothes_fingerprint(person_id, person_name, clothes_vector, unknown_clothes)
     print(f"New person saved: {person_name}")
@@ -405,7 +433,9 @@ def maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen
     previous_seconds = last_seen_seconds.get(person_id)
     if previous_seconds is None or abs(clip_seconds - previous_seconds) > NEW_APPEARANCE_GAP_SECONDS:
         frame_path = save_full_frame(frame, person_id, clip_seconds)
+        t0 = time.perf_counter()
         db.add_appearance(DB_PATH, person_id, clip_seconds, frame_path)
+        prof_add("database", time.perf_counter() - t0)
         print(f"Saved appearance: {person_name} at {clip_seconds:.1f}s")
     last_seen_seconds[person_id] = clip_seconds
 
@@ -543,7 +573,9 @@ def join_existing_unknown(averaged_face, averaged_clothes, unknown_people, unkno
             maybe_add_clothes_fingerprint(person_id, person_name, averaged_clothes, unknown_clothes)
         return person_id, person_name, score
     if use_clothes:
+        t0 = time.perf_counter()
         clothes_id, clothes_name, _ = match_unknown_by_clothes(averaged_face, averaged_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds)
+        prof_add("clothes", time.perf_counter() - t0)
         if clothes_id is not None:
             face_score = best_score_for_person(averaged_face, clothes_id, unknown_people)
             maybe_add_unknown_fingerprint(clothes_id, clothes_name, averaged_face, face_score, unknown_people)
@@ -567,7 +599,9 @@ def collect_track_votes(frame, face, track, recognizer, is_strict, use_clothes):
     if vote_agrees(fingerprint, track["strict_votes"]):
         track["strict_votes"].append(fingerprint)
     if use_clothes and len(track["clothes_fingerprints"]) < MAX_CLOTHES_FINGERPRINTS:
+        t0 = time.perf_counter()
         clothes_vector = faces.clothes_fingerprint(frame, face, MIN_TORSO_PIXELS)
+        prof_add("clothes", time.perf_counter() - t0)
         if clothes_vector is not None:
             track["clothes_fingerprints"].append(clothes_vector)
 
@@ -647,9 +681,11 @@ def process_tracked_face(frame, face, track, recognizer, known_people, unknown_p
 def record_seen_together(tracks, matched_indices):
     """Record every pair of distinct decided person IDs active in the same frame."""
     active_ids = sorted({tracks[i]["person_id"] for i in matched_indices if tracks[i]["person_id"] is not None})
+    t0 = time.perf_counter()
     for idx_a in range(len(active_ids)):
         for idx_b in range(idx_a + 1, len(active_ids)):
             db.add_seen_together(DB_PATH, active_ids[idx_a], active_ids[idx_b])
+    prof_add("database", time.perf_counter() - t0)
 
 def average_unknown_vectors(unknown_people):
     """Return sorted list of (person_id, person_name, avg_vector) for Unknowns."""
@@ -676,14 +712,19 @@ def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clo
     score = faces.cosine_score(keep_vec, drop_vec)
     if score < MERGE_THRESHOLD:
         return False
+    t0 = time.perf_counter()
     db.merge_people(DB_PATH, keep_id, drop_id)
+    prof_add("database", time.perf_counter() - t0)
     apply_merge_in_memory(keep_id, keep_name, drop_id, unknown_people, unknown_clothes, tracks)
     print(f"Merged {drop_name} into {keep_name} (score={score:.2f})")
     return True
 
 def maybe_merge_unknowns(unknown_people, unknown_clothes, tracks):
     """Merge similar Unknown cards never seen together and return [(keep_name, drop_name)]."""
-    avgs, seen_pairs, dropped, merges = average_unknown_vectors(unknown_people), db.list_seen_together(DB_PATH), set(), []
+    t0 = time.perf_counter()
+    seen_pairs = db.list_seen_together(DB_PATH)
+    prof_add("database", time.perf_counter() - t0)
+    avgs, dropped, merges = average_unknown_vectors(unknown_people), set(), []
     for i, keep_item in enumerate(avgs):
         if keep_item[0] in dropped:
             continue
@@ -709,6 +750,19 @@ def select_fp_tracks(detected_faces, face_tracks, overlapping):
         track["wait_frames"] = 0 if id(track) in allowed else track["wait_frames"] + 1
     return allowed
 
+def prof_sub_total():
+    """Return combined clothes and database seconds so fingerprint avoids double-counting."""
+    return (_prof["clothes"] + _prof["database"]) if _prof is not None else 0.0
+
+def track_assign_step(detected_faces, tracks):
+    """Associate detections with tracks, find overlaps, and apply the SFace frame budget."""
+    t_tr = time.perf_counter()
+    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, tracks)
+    overlapping = find_overlapping_tracks(tracks, matched_indices)
+    fp_allowed = select_fp_tracks(detected_faces, face_tracks, overlapping)
+    prof_add("track", time.perf_counter() - t_tr)
+    return face_tracks, matched_indices, overlapping, fp_allowed
+
 def step_one_face(frame, face, track, clip_seconds, recognizer, state, fp_allowed, draw, save_appearances, hooks):
     """Process one matched (face, track) pair through the shared recognition logic."""
     pre = hooks["on_pre_face"](hooks["ctx"], face, track, fp_allowed) if hooks and "on_pre_face" in hooks else None
@@ -718,9 +772,10 @@ def step_one_face(frame, face, track, clip_seconds, recognizer, state, fp_allowe
         return None
     if draw and DRAW_TORSO_BOX:
         draw_torso_debug_box(frame, face)
-    t1 = time.perf_counter()
+    sub_before, t1 = prof_sub_total(), time.perf_counter()
     decided_id, label_text, box_color = process_tracked_face(frame, face, track, recognizer, state["known"], state["unknown"], state["clothes"], state["last_seen"], clip_seconds, USE_CLOTHES, id(track) not in fp_allowed)
     fp_dt = time.perf_counter() - t1
+    prof_add("fingerprint", fp_dt - (prof_sub_total() - sub_before))
     if save_appearances and decided_id is not None:
         maybe_save_appearance(frame, decided_id, track["person_name"], clip_seconds, state["appear_seen"])
     if draw:
@@ -733,10 +788,8 @@ def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=F
     """Run one shared detect-track-match-prune pipeline step for live, upload, and measure."""
     t0 = time.perf_counter()
     detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS)
-    detect_dt = time.perf_counter() - t0
-    face_tracks, matched_indices = match_faces_to_tracks(detected_faces, state["tracks"])
-    overlapping = find_overlapping_tracks(state["tracks"], matched_indices)
-    fp_allowed = select_fp_tracks(detected_faces, face_tracks, overlapping)
+    detect_dt = time.perf_counter() - t0; prof_add("detect", detect_dt)
+    face_tracks, matched_indices, overlapping, fp_allowed = track_assign_step(detected_faces, state["tracks"])
     if hooks and "on_detect" in hooks:
         hooks["on_detect"](hooks["ctx"], detected_faces, detect_dt, overlapping)
     decided_ids = [step_one_face(frame, f, t, clip_seconds, recognizer, state, fp_allowed, draw, save_appearances, hooks) for f, t in zip(detected_faces, face_tracks)]
@@ -745,7 +798,9 @@ def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=F
     record_seen_together(state["tracks"], matched_indices)
     if hooks and "on_before_prune" in hooks:
         hooks["on_before_prune"](hooks["ctx"], matched_indices)
+    t_pr = time.perf_counter()
     prune_missed_tracks(state["tracks"], matched_indices, max_missed_for(state.get("every_n", ANALYSE_EVERY_N_FRAMES)))
+    prof_add("track", time.perf_counter() - t_pr)
     return detected_faces, face_tracks, matched_indices
 
 def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds):
@@ -1872,6 +1927,95 @@ def start_server(mode="choose"):
     print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
     web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
 
+def get_cpu_model():
+    """Return the CPU model string from Windows registry or platform.processor()."""
+    if winreg is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        except OSError:
+            pass
+    return platform.processor() or "Unknown CPU"
+
+def extract_opencv_build_lines():
+    """Extract OpenCV threading and Video I/O lines from cv2.getBuildInformation()."""
+    selected, in_video = [], False
+    for line in cv2.getBuildInformation().splitlines():
+        if "Video I/O:" in line:
+            in_video = True
+        elif in_video and line and not line.startswith("    "):
+            in_video = False
+        if in_video or "Parallel framework:" in line:
+            selected.append(line)
+    return selected
+
+def print_profile_env():
+    """Print CPU model, core count, cv2.getNumThreads(), and OpenCV build lines."""
+    print(f"CPU: {get_cpu_model()} | Cores: {os.cpu_count()} | cv2.getNumThreads(): {cv2.getNumThreads()}")
+    for line in extract_opencv_build_lines():
+        print(line)
+
+def run_profile_loop(capture, fps, detector, recognizer, state):
+    """Run full live-equivalent per-frame pipeline over capture and time each stage."""
+    video_frames, analysed_frames, last_merge = 0, 0, 0.0
+    while True:
+        t0 = time.perf_counter()
+        read_ok, frame = capture.read()
+        prof_add("decode", time.perf_counter() - t0)
+        if not read_ok:
+            break
+        video_frames += 1; clip_s = video_frames / fps
+        if (video_frames - 1) % ANALYSE_EVERY_N_FRAMES == 0:
+            analysed_frames += 1
+            step_frame_pipeline(frame, clip_s, detector, recognizer, state, draw=False, save_appearances=True)
+            last_merge = run_periodic_merge(clip_s, last_merge, state["unknown"], state["clothes"], state["tracks"])
+        t_dr = time.perf_counter()
+        draw_cached_tracks(frame, state["tracks"]); draw_fps(frame, 0.0)
+        prof_add("draw", time.perf_counter() - t_dr)
+        t_jpg = time.perf_counter(); cv2.imencode(".jpg", frame); prof_add("JPEG", time.perf_counter() - t_jpg)
+    return video_frames, analysed_frames
+
+def print_profile_report(clip_path, video_frames, analysed_frames, fps, wall_s):
+    """Print average ms per analysed frame and per second of video for every stage."""
+    vid_s = max(video_frames / max(fps, 1.0), 1e-6)
+    an_n = max(analysed_frames, 1)
+    print(f"\nProfile: {clip_path} | {video_frames} frames @ {fps:.2f} FPS ({vid_s:.2f}s) | {analysed_frames} analysed (every {ANALYSE_EVERY_N_FRAMES})")
+    print(f"{'Stage':<14} | {'ms / analysed frame':>19} | {'ms / s of video':>15}")
+    print("-" * 55)
+    for stage in ("decode", "motion", "detect", "track", "fingerprint", "clothes", "draw", "JPEG", "database"):
+        ms = _prof[stage] * MS_PER_SECOND
+        print(f"{stage:<14} | {ms / an_n:>19.2f} | {ms / vid_s:>15.2f}")
+    stage_ms = sum(_prof.values()) * MS_PER_SECOND
+    wall_ms_s = wall_s * MS_PER_SECOND / vid_s
+    print("-" * 55)
+    print(f"{'Total (stages)':<14} | {stage_ms / an_n:>19.2f} | {stage_ms / vid_s:>15.2f}")
+    print(f"{'Total wall CPU':<14} | {wall_s * MS_PER_SECOND / an_n:>19.2f} | {wall_ms_s:>15.2f} ({MS_PER_SECOND / max(wall_ms_s, 1e-6):.2f}x real-time)")
+
+def run_profile(clip_name=None):
+    """Profile one clip across all 9 R0 stages in a clean temporary directory."""
+    global _prof
+    target = clip_name or CLIP_FILE
+    orig_dir, temp_dir = DATA_FOLDER, tempfile.mkdtemp()
+    _prof = new_profile_stats()
+    try:
+        set_active_data_dir(temp_dir); ensure_data_folders(); db.init_db(DB_PATH)
+        detector, recognizer = faces.load_models(DETECTOR_MODEL_PATH, RECOGNIZER_MODEL_PATH, DETECT_SCORE)
+        state = {"known": sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer), "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
+        cap = open_video(target); fps = valid_video_fps(cap)
+        t_start = time.perf_counter()
+        video_frames, analysed_frames = run_profile_loop(cap, fps, detector, recognizer, state)
+        wall_s = time.perf_counter() - t_start; cap.release()
+        print_profile_env(); print_profile_report(target, video_frames, analysed_frames, fps, wall_s)
+    finally:
+        _prof = None; set_active_data_dir(orig_dir); shutil.rmtree(temp_dir)
+
+def parse_profile_clip(argv):
+    """Return clip path/name from --profile [--clip <name>] or --profile <name>."""
+    if "--clip" in argv and len(argv) > argv.index("--clip") + 1:
+        return argv[argv.index("--clip") + 1]
+    idx = argv.index("--profile")
+    return argv[idx + 1] if len(argv) > idx + 1 and not argv[idx + 1].startswith("--") else None
+
 def parse_known_arg(argv):
     """Override KNOWN_FOLDER when --known <folder> is passed on the command line."""
     global KNOWN_FOLDER
@@ -1886,11 +2030,13 @@ if __name__ == "__main__":
         print("Cleared data/ and data_upload/ and reset databases. known/ was kept.")
     elif "--measure" in sys.argv:
         run_measure(*parse_measure_args(sys.argv))
+    elif "--profile" in sys.argv:
+        run_profile(parse_profile_clip(sys.argv))
     elif "--review" in sys.argv:
         clip, _, _, confirm_n = parse_measure_args(sys.argv)
         run_review(clip, confirm_n)
     elif "--help" in sys.argv or "-h" in sys.argv:
-        print("Usage: python app.py [--live | --upload | --reset | --measure [--clip <clip>] | --review [--clip <clip>]] [--known <folder>]")
+        print("Usage: python app.py [--live | --upload | --reset | --measure [--clip <clip>] | --profile [--clip <clip>] | --review [--clip <clip>]] [--known <folder>]")
     elif "--live" in sys.argv:
         start_server("live")
     elif "--upload" in sys.argv:

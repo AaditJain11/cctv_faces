@@ -119,6 +119,7 @@ Open **`http://127.0.0.1:5000`** in Chrome or Edge.
 * **Use a separate Known folder:** `python app.py --known known_new`
 * **Reset `data/` and `data_upload/` databases and saved images (keeps `known/`):** `python app.py --reset`
 * **Measure crowd/eye-GT metrics on ChokePoint:** `python app.py --measure --clip test.mp4` (or `--clip test_crowd.mp4`, `--clip test2.mp4`)
+* **Profile per-stage CPU milliseconds:** `python app.py --profile --clip test.mp4`
 
 ## 5. Constants in `app.py`
 
