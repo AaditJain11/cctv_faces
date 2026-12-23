@@ -1,7 +1,10 @@
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +55,33 @@ USE_HW_DECODE = False
 LIVE_PREVIEW_FPS = 10
 # Maximum pixel width of /live preview frames before JPEG encoding (0 keeps full size).
 LIVE_PREVIEW_MAX_WIDTH = 640
+
+# --- Reliability ---
+# Seconds without a new decoded frame before an active stream is treated as stalled and restarted.
+STALL_SECONDS = 10.0
+# Initial delay in seconds before trying to reconnect to a dropped camera stream.
+RECONNECT_INITIAL_SECONDS = 2.0
+# Maximum exponential back-off delay in seconds between reconnect attempts.
+RECONNECT_MAX_BACKOFF_SECONDS = 30.0
+# OpenCV FFmpeg open/read timeout in milliseconds so dead RTSP connections abort promptly.
+RTSP_TIMEOUT_MS = 5000
+# Maximum age in days for saved appearance snapshots and inactive Unknown cards.
+RETENTION_DAYS = 7
+# Maximum allowed active data folder size in gigabytes before deleting oldest items.
+DATA_LIMIT_GB = 20.0
+# Interval in minutes between automatic age and disk-limit retention passes.
+RETENTION_CHECK_MINUTES = 60
+# Rotating log filename stored inside the active data folder.
+LOG_FILENAME = "app.log"
+# Maximum bytes per rotating log file before rolling over.
+LOG_MAX_BYTES = 5 * 1024 * 1024
+# Number of rotated backup log files kept beside app.log.
+LOG_BACKUP_COUNT = 3
+# Seconds in one day and one minute for retention math.
+SECONDS_PER_DAY = 86400
+SECONDS_PER_MINUTE = 60
+# Number of bytes per gigabyte for DATA_LIMIT_GB checks.
+BYTES_PER_GB = 1024 * 1024 * 1024
 
 # --- Upload ---
 # Maximum allowed uploaded video file size in megabytes.
@@ -263,6 +293,45 @@ live_status = {"state": "idle", "source": VIDEO_SOURCE, "error": ""}
 _prof = None
 health_every_override = None
 _psutil_proc = None
+_logger = None
+_log_handler = None
+health_metrics = {"started_at": 0.0, "fps": 0.0, "analysed_fps": 0.0, "lag": 0.0, "tracks": 0, "reconnects": 0, "stalls": 0, "errors": 0, "last_frame_t": 0.0}
+
+def setup_logger(data_dir):
+    """Attach a rotating file logger inside data_dir cleanly."""
+    global _logger, _log_handler
+    close_logger()
+    os.makedirs(data_dir, exist_ok=True)
+    _logger = logging.getLogger("cctv_faces")
+    _logger.setLevel(logging.INFO)
+    _logger.propagate = False
+    _log_handler = RotatingFileHandler(os.path.join(data_dir, LOG_FILENAME), maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
+    _log_handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    _logger.addHandler(_log_handler)
+
+def close_logger():
+    """Close any open rotating log file handler safely."""
+    global _log_handler
+    if _logger is not None and _log_handler is not None:
+        _logger.removeHandler(_log_handler)
+        _log_handler.close()
+    _log_handler = None
+
+def log_msg(level, msg, exc_info=False):
+    """Print msg to console and write it to the rotating log file when active."""
+    print(msg)
+    if _logger is not None:
+        getattr(_logger, level, _logger.info)(msg, exc_info=exc_info)
+
+def reset_health_metrics():
+    """Reset runtime health metrics at the start of live monitoring."""
+    with status_lock:
+        health_metrics.update({"started_at": time.time(), "fps": 0.0, "analysed_fps": 0.0, "lag": 0.0, "tracks": 0, "reconnects": 0, "stalls": 0, "errors": 0, "last_frame_t": 0.0})
+
+def inc_health(key, amount=1):
+    """Increment a counter in health_metrics under status_lock."""
+    with status_lock:
+        health_metrics[key] = health_metrics.get(key, 0) + amount
 
 def prof_add(stage, seconds):
     """Accumulate elapsed seconds for stage when --profile is active."""
@@ -313,19 +382,31 @@ def get_clip_duration(clip_file):
     return max(frame_count / clip_fps, MIN_CLIP_DURATION_SECONDS)
 
 def open_capture_with_backend(source, hw_accel=None):
-    """Open video source via CAP_FFMPEG with optional hardware acceleration setting."""
+    """Open video source via CAP_FFMPEG with RTSP timeouts and optional HW accel."""
+    if source.startswith("rtsp://"):
+        opts = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, RTSP_TIMEOUT_MS, cv2.CAP_PROP_READ_TIMEOUT_MSEC, RTSP_TIMEOUT_MS]
+        if hw_accel is not None:
+            opts += [cv2.CAP_PROP_HW_ACCELERATION, hw_accel]
+        return cv2.VideoCapture(source, cv2.CAP_FFMPEG, opts)
     if hw_accel is None:
-        return cv2.VideoCapture(source, cv2.CAP_FFMPEG) if source.startswith("rtsp://") else cv2.VideoCapture(source)
+        return cv2.VideoCapture(source)
     return cv2.VideoCapture(source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, hw_accel])
 
-def open_video(source):
-    """Open video source, trying hardware decode first when enabled with CPU fallback."""
+def try_open_video(source):
+    """Try opening video source with configured backend and return capture or None."""
     attempts = (cv2.VIDEO_ACCELERATION_D3D11, cv2.VIDEO_ACCELERATION_ANY, None) if USE_HW_DECODE else (None,)
     for hw_accel in attempts:
         capture = open_capture_with_backend(source, hw_accel)
         if capture.isOpened():
             return capture
         capture.release()
+    return None
+
+def open_video(source):
+    """Open video source or exit with a clear message when unavailable."""
+    capture = try_open_video(source)
+    if capture is not None:
+        return capture
     print(f"Error: could not open video source '{source}'.")
     print("Start MediaMTX and ffmpeg first." if source.startswith("rtsp://") else f"Make sure {CLIP_FILE} is present.")
     raise SystemExit(1)
@@ -882,7 +963,7 @@ def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=F
 def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds, motion_state=None, draw=True):
     """Detect faces, track them across frames, and record appearances once decided."""
     state = {"known": known_people, "unknown": unknown_people, "clothes": unknown_clothes, "last_seen": unknown_last_seen, "appear_seen": last_seen_seconds, "tracks": tracks, "every_n": ANALYSE_EVERY_N_FRAMES}
-    if motion_state is not None:
+    if motion_state:
         state["motion"] = motion_state
     step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=draw, save_appearances=True)
 
@@ -1511,24 +1592,149 @@ def set_latest_jpeg(jpeg):
         with frame_lock:
             latest_jpeg_bytes = jpeg
 
-def read_frames_loop(capture, is_rtsp, stop_event=None):
-    """Continuously drain the camera/RTSP buffer so frames never pixelate or lag."""
-    global latest_raw_frame, latest_raw_time, stream_ended
+def remove_file_if_exists(rel_or_abs, base_dir=""):
+    """Remove rel_or_abs file cleanly if it exists and return True when deleted."""
+    if not rel_or_abs:
+        return False
+    path = rel_or_abs if not base_dir else os.path.join(base_dir, rel_or_abs)
+    if os.path.isfile(path):
+        os.remove(path)
+        return True
+    return False
+
+def data_dir_size_bytes(folder):
+    """Return total byte size of all files under folder."""
+    total = 0
+    for root, _, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+def purge_unknown_in_memory(drop_ids, unknown_people, unknown_clothes, tracks):
+    """Remove expired or evicted Unknown IDs from in-memory vectors and tracks."""
+    if not drop_ids:
+        return
+    unknown_people[:] = [r for r in unknown_people if r[0] not in drop_ids]
+    unknown_clothes[:] = [r for r in unknown_clothes if r[0] not in drop_ids]
+    faces.invalidate_index(unknown_people); faces.invalidate_index(unknown_clothes)
+    for track in tracks:
+        if track["person_id"] in drop_ids:
+            reset_track_identity(track)
+
+def file_mtime_or_zero(data_dir, rel_path):
+    """Return file mtime in epoch seconds or 0.0 when missing."""
+    if not rel_path:
+        return 0.0
     try:
-        while stop_event is None or not stop_event.is_set():
-            read_ok, frame = capture.read()
-            if not read_ok:
-                if is_rtsp:
-                    print("RTSP stream ended or disconnected. Check MediaMTX and ffmpeg.")
-                    stream_ended = True
-                    set_live_status(state="error", error="RTSP stream disconnected. Check MediaMTX and FFmpeg.")
-                    break
-                capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                continue
-            with raw_frame_lock:
-                latest_raw_frame, latest_raw_time = frame, time.time()
-    finally:
+        return os.path.getmtime(os.path.join(data_dir, rel_path))
+    except OSError:
+        return 0.0
+
+def prune_by_age(data_dir, cutoff_ts, unknown_people, unknown_clothes, tracks):
+    """Delete frames older than cutoff_ts and Unknowns with no visit since cutoff_ts."""
+    removed_files = 0
+    for rel_path in db.delete_old_appearances(DB_PATH, cutoff_ts):
+        if remove_file_if_exists(rel_path, data_dir):
+            removed_files += 1
+    drop_ids = set()
+    for pid, crop, clothes_crop, last_ts in db.list_unknown_retention_candidates(DB_PATH):
+        latest_ts = max(last_ts, file_mtime_or_zero(data_dir, crop), file_mtime_or_zero(data_dir, clothes_crop))
+        if latest_ts < cutoff_ts:
+            remove_file_if_exists(crop, data_dir); remove_file_if_exists(clothes_crop, data_dir)
+            db.delete_person(DB_PATH, pid); drop_ids.add(pid)
+    purge_unknown_in_memory(drop_ids, unknown_people, unknown_clothes, tracks)
+    return removed_files, len(drop_ids)
+
+def prune_oldest_frames_step(data_dir):
+    """Delete up to 50 oldest appearance snapshot files and return bytes freed or count."""
+    rows = db.list_oldest_appearance_frames(DB_PATH, 50)
+    cleared_ids, count = [], 0
+    for aid, rel_path in rows:
+        if remove_file_if_exists(rel_path, data_dir):
+            count += 1
+        cleared_ids.append(aid)
+    db.clear_appearance_frames(DB_PATH, cleared_ids)
+    return count
+
+def prune_by_size(data_dir, limit_bytes, unknown_people, unknown_clothes, tracks):
+    """Delete oldest frames then oldest Unknowns (never Known) until under limit_bytes."""
+    files_del, people_del = 0, 0
+    while data_dir_size_bytes(data_dir) > limit_bytes:
+        freed_frames = prune_oldest_frames_step(data_dir)
+        files_del += freed_frames
+        if freed_frames > 0:
+            continue
+        oldest = db.list_unknown_retention_candidates(DB_PATH)
+        if not oldest:
+            break
+        pid, crop, clothes_crop, _ = oldest[0]
+        remove_file_if_exists(crop, data_dir); remove_file_if_exists(clothes_crop, data_dir)
+        db.delete_person(DB_PATH, pid)
+        purge_unknown_in_memory({pid}, unknown_people, unknown_clothes, tracks)
+        people_del += 1
+    return files_del, people_del
+
+def run_retention_job(data_dir, unknown_people, unknown_clothes, tracks, max_days=RETENTION_DAYS, max_gb=DATA_LIMIT_GB):
+    """Enforce retention age and disk limit on saved frames and Unknown cards."""
+    cutoff_ts = time.time() - max_days * SECONDS_PER_DAY
+    f_age, p_age = prune_by_age(data_dir, cutoff_ts, unknown_people, unknown_clothes, tracks)
+    f_size, p_size = prune_by_size(data_dir, int(max_gb * BYTES_PER_GB), unknown_people, unknown_clothes, tracks)
+    if f_age or p_age or f_size or p_size:
+        log_msg("info", f"Retention pruned {f_age + f_size} frame(s) and {p_age + p_size} Unknown(s) (size={data_dir_size_bytes(data_dir) / BYTES_PER_MB:.1f} MB).")
+
+def wait_or_stop(seconds, stop_event, reader_stop=None):
+    """Sleep in short slices until seconds elapse or any stop event triggers."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if (stop_event is not None and stop_event.is_set()) or (reader_stop is not None and reader_stop.is_set()):
+            return True
+        time.sleep(min(0.25, max(0.01, deadline - time.time())))
+    return False
+
+def handle_stream_read_failure(source, capture, is_rtsp, backoff, stop_event, reader_stop):
+    """Handle EOF/disconnect: loop local files or back off and reconnect RTSP."""
+    if not is_rtsp:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        return capture, backoff
+    if capture is not None:
         capture.release()
+    inc_health("reconnects")
+    set_live_status(state="reconnecting", source=source, error=f"Camera disconnected; retrying in {backoff:.0f}s.")
+    log_msg("warning", f"RTSP disconnected/empty ({source}); reconnecting in {backoff:.0f}s.")
+    if wait_or_stop(backoff, stop_event, reader_stop):
+        return None, backoff
+    return None, min(backoff * 2.0, RECONNECT_MAX_BACKOFF_SECONDS)
+
+def read_next_frame_step(capture, source, is_rtsp, backoff, stop_event, reader_stop):
+    """Open capture if needed, read one frame, and handle reconnect backoff."""
+    if capture is None:
+        capture = try_open_video(source)
+        if capture is None:
+            return handle_stream_read_failure(source, None, is_rtsp, backoff, stop_event, reader_stop) + (None,)
+    read_ok, frame = capture.read()
+    if not read_ok:
+        return handle_stream_read_failure(source, capture, is_rtsp, backoff, stop_event, reader_stop) + (None,)
+    if get_live_status()["state"] != "running":
+        set_live_status(state="running", source=source, error="")
+        log_msg("info", f"Stream connected: {source}")
+    return capture, RECONNECT_INITIAL_SECONDS, frame
+
+def read_frames_loop(source, is_rtsp, stop_event=None, reader_stop=None):
+    """Drain frames continuously with exponential-backoff reconnect for RTSP."""
+    global latest_raw_frame, latest_raw_time
+    capture, backoff = None, RECONNECT_INITIAL_SECONDS
+    try:
+        while (stop_event is None or not stop_event.is_set()) and (reader_stop is None or not reader_stop.is_set()):
+            capture, backoff, frame = read_next_frame_step(capture, source, is_rtsp, backoff, stop_event, reader_stop)
+            if frame is not None:
+                with raw_frame_lock:
+                    latest_raw_frame, latest_raw_time = frame, time.time()
+    finally:
+        if capture is not None:
+            capture.release()
 
 def next_raw_frame():
     """Return (frame_copy, read_time, newest_read_time) or (None, 0.0, 0.0)."""
@@ -1546,10 +1752,17 @@ def report_fps(fps_frame_count, window_start_time, frames_per_second):
         return 0, time.time(), frames_per_second
     return fps_frame_count, window_start_time, frames_per_second
 
+def start_reader_thread(source, is_rtsp, stop_event):
+    """Spawn a new reader daemon thread with its own reader_stop event."""
+    reader_stop = threading.Event()
+    threading.Thread(target=read_frames_loop, args=(source, is_rtsp, stop_event, reader_stop), daemon=True).start()
+    return reader_stop
+
 def setup_video_state(source, stop_event=None):
     """Load models, database fingerprints, and start the background frame reader."""
-    global latest_raw_frame, stream_ended
-    stream_ended, latest_raw_frame = False, None
+    global latest_raw_frame, latest_raw_time, stream_ended
+    stream_ended, latest_raw_frame, latest_raw_time = False, None, 0.0
+    reset_health_metrics()
     with status_lock:
         pending_live_updates.clear()
     set_live_status(state="connecting", source=source, error="")
@@ -1559,10 +1772,12 @@ def setup_video_state(source, stop_event=None):
     unknown_people = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="face")
     unknown_clothes = db.load_fingerprints_by_kind(DB_PATH, "unknown", source="clothes")
     is_rtsp = source.startswith("rtsp://")
+    if not is_rtsp:
+        open_video(source).release()
     clip_duration = get_clip_duration(CLIP_FILE) if is_rtsp else 0.0
-    threading.Thread(target=read_frames_loop, args=(open_video(source), is_rtsp, stop_event), daemon=True).start()
+    reader_stop = start_reader_thread(source, is_rtsp, stop_event)
     set_live_status(state="running", source=source, error="")
-    return detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration
+    return detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration, reader_stop
 
 def run_video_thread(source, stop_event=None):
     """Run video_loop and update live_status if opening the stream fails."""
@@ -1612,48 +1827,115 @@ def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes
     return last_merge
 
 def read_cpu_core_pct():
-    """Return process CPU usage as % of one core via psutil when enabled, else None."""
+    """Return process CPU usage as % of one core via psutil, priming on first call."""
     global _psutil_proc
-    if health_every_override is None:
-        return None
     if _psutil_proc is None:
         import psutil
         _psutil_proc = psutil.Process()
         _psutil_proc.cpu_percent()
     return _psutil_proc.cpu_percent()
 
+def read_memory_mb():
+    """Return resident process memory in megabytes via psutil."""
+    read_cpu_core_pct()
+    return _psutil_proc.memory_info().rss / float(BYTES_PER_MB)
+
 def maybe_print_health(start_t, last_h, h_count, frame_t, tracks):
-    """Print live-run health every STATS_EVERY_SECONDS (or --health-every) and return (last_h, h_count)."""
+    """Update health metrics and print [HEALTH] line once per STATS_EVERY_SECONDS."""
     now, interval = time.time(), (health_every_override or STATS_EVERY_SECONDS)
     if now - last_h < interval:
         return last_h, h_count
     with raw_frame_lock:
         newest_t = latest_raw_time
-    lag = max(0.0, newest_t - frame_t)
-    cards, cpu_pct = len(db.list_people(DB_PATH)), read_cpu_core_pct()
-    extra = f" | cpu_core={cpu_pct:.1f}%" if cpu_pct is not None else ""
-    print(f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={h_count / (now - last_h):.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}{extra}")
+    lag, afps = max(0.0, newest_t - frame_t), h_count / max(now - last_h, 1e-6)
+    with status_lock:
+        health_metrics.update({"analysed_fps": round(afps, 2), "lag": round(lag, 3), "tracks": len(tracks), "last_frame_t": newest_t})
+    cards = len(db.list_people(DB_PATH))
+    extra = f" | cpu_core={read_cpu_core_pct():.1f}%" if health_every_override is not None else ""
+    log_msg("info", f"[HEALTH] elapsed={now - start_t:.0f}s | analysed_fps={afps:.1f} | lag={lag:.2f}s | cards={cards} | tracks={len(tracks)}{extra}")
     return now, 0
 
+def safe_live_handle(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state):
+    """Run one live per-frame pipeline step inside a broad safety try/except."""
+    try:
+        handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state, False)
+    except Exception:
+        traceback.print_exc()
+        inc_health("errors")
+        log_msg("error", "Per-frame exception in live loop (continuing)", exc_info=True)
+
+def check_stream_stall(source, is_rtsp, reader_stop, last_kick, stop_event):
+    """Restart the frame reader thread when a running RTSP stream stalls >= STALL_SECONDS."""
+    if not is_rtsp or get_live_status()["state"] != "running":
+        return reader_stop, last_kick
+    with raw_frame_lock:
+        newest_t = latest_raw_time
+    if newest_t > 0.0 and (time.time() - newest_t) >= STALL_SECONDS and (time.time() - last_kick) >= STALL_SECONDS:
+        inc_health("stalls")
+        log_msg("warning", f"RTSP stalled (>={STALL_SECONDS:.0f}s without frames); restarting reader.")
+        set_live_status(state="reconnecting", source=source, error="Stream stalled; reconnecting.")
+        reader_stop.set()
+        with raw_frame_lock:
+            global latest_raw_frame
+            latest_raw_frame = None
+        return start_reader_thread(source, is_rtsp, stop_event), time.time()
+    return reader_stop, last_kick
+
+def flush_open_visits(frame, tracks, appear_seen, clip_seconds):
+    """Save a closing appearance for any decided active track on clean shutdown."""
+    for track in tracks:
+        pid = track.get("person_id")
+        if pid is None:
+            continue
+        prev = appear_seen.get(pid)
+        if prev is None or abs(clip_seconds - prev) >= NEW_APPEARANCE_GAP_SECONDS:
+            fpath = save_full_frame(frame, pid, clip_seconds) if frame is not None else ""
+            db.add_appearance(DB_PATH, pid, clip_seconds, fpath)
+            appear_seen[pid] = clip_seconds
+
+def clean_shutdown_live(last_frame, tracks, appear_seen, unknown_people, unknown_clothes, reader_stop, clip_seconds):
+    """Stop reader, save open visits, merge recent Unknowns, and checkpoint WAL."""
+    reader_stop.set()
+    flush_open_visits(last_frame, tracks, appear_seen, clip_seconds)
+    maybe_merge_unknowns(unknown_people, unknown_clothes, tracks, recent_only=True)
+    db.checkpoint_wal(DB_PATH)
+    log_msg("info", "Clean live shutdown finished (open visits saved, WAL checkpointed).")
+
+def live_frame_step(frame, frame_t, raw_n, t0, clip_dur, is_rtsp, state):
+    """Run periodic analysis, merge, health check, retention, and preview for one live frame."""
+    det, rec, known, unknown, clothes, unk_seen, last_seen, tracks, mot = state["ctx"]
+    clip_s = ((time.time() - t0) % max(clip_dur, 1.0)) if is_rtsp else (time.time() - t0)
+    if (raw_n - 1) % ANALYSE_EVERY_N_FRAMES == 0:
+        apply_live_updates(known, unknown, clothes, tracks)
+        safe_live_handle(frame, det, rec, known, unknown, clothes, unk_seen, last_seen, tracks, clip_s, mot)
+        state["last_m"] = run_periodic_merge(time.time() - t0, state["last_m"], unknown, clothes, tracks, (unk_seen, last_seen))
+        state["last_h"], state["h_n"] = maybe_print_health(t0, state["last_h"], state["h_n"] + 1, frame_t, tracks)
+    if (time.time() - state["last_ret"]) >= RETENTION_CHECK_MINUTES * SECONDS_PER_MINUTE:
+        run_retention_job(DATA_FOLDER, unknown, clothes, tracks)
+        state["last_ret"] = time.time()
+    state["fps_n"], state["win_t"], state["fps"] = report_fps(state["fps_n"] + 1, state["win_t"], state["fps"])
+    with status_lock:
+        health_metrics.update({"fps": round(state["fps"], 2), "tracks": len(tracks), "lag": round(max(0.0, latest_raw_time - frame_t), 3), "last_frame_t": latest_raw_time})
+    state["pv_t"], jpeg = render_preview_if_due(frame, tracks, state["fps"], time.time(), state["pv_t"], has_live_viewers())
+    set_latest_jpeg(jpeg)
+
 def video_loop(source, stop_event=None):
-    """Run face recognition in the background and update the latest JPEG frame."""
-    detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source, stop_event)
-    stream_start, last_seen, unknown_seen, tracks, motion_state = time.time(), {}, {}, [], {}
-    fps_count, window_start, fps, raw_count, last_merge, last_h, h_count, last_pv_t = 0, time.time(), 0.0, 0, 0.0, time.time(), 0, -1.0
-    while not stream_ended and (stop_event is None or not stop_event.is_set()):
-        frame, frame_t, _ = next_raw_frame()
-        if frame is None:
-            time.sleep(READ_WAIT_SECONDS); continue
-        raw_count += 1
-        clip_seconds = (time.time() - stream_start) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start)
-        if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
-            apply_live_updates(known_people, unknown_people, unknown_clothes, tracks)
-            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state, False)
-            last_merge = run_periodic_merge(time.time() - stream_start, last_merge, unknown_people, unknown_clothes, tracks, (unknown_seen, last_seen))
-            last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
-        fps_count, window_start, fps = report_fps(fps_count + 1, window_start, fps)
-        last_pv_t, jpeg = render_preview_if_due(frame, tracks, fps, time.time(), last_pv_t, has_live_viewers())
-        set_latest_jpeg(jpeg)
+    """Run live face recognition with stall watchdog, retention, and clean shutdown."""
+    det, rec, known, unknown, clothes, is_rtsp, clip_dur, r_stop = setup_video_state(source, stop_event)
+    t0, last_seen, unk_seen, tracks = time.time(), {}, {}, []
+    mot = {"prev": None, "hold_until": -1.0, "last_det": -1.0, "last_t": 0.0}
+    st = {"ctx": (det, rec, known, unknown, clothes, unk_seen, last_seen, tracks, mot), "fps_n": 0, "win_t": time.time(), "fps": 0.0, "last_m": 0.0, "last_ret": time.time(), "last_h": time.time(), "h_n": 0, "pv_t": -1.0}
+    raw_n, kick_t, last_fr = 0, time.time(), None
+    try:
+        while not stream_ended and (stop_event is None or not stop_event.is_set()):
+            frame, frame_t, _ = next_raw_frame()
+            r_stop, kick_t = check_stream_stall(source, is_rtsp, r_stop, kick_t, stop_event)
+            if frame is None:
+                time.sleep(READ_WAIT_SECONDS); continue
+            raw_n, last_fr = raw_n + 1, frame
+            live_frame_step(frame, frame_t, raw_n, t0, clip_dur, is_rtsp, st)
+    finally:
+        clean_shutdown_live(last_fr, tracks, last_seen, unknown, clothes, r_stop, time.time() - t0)
 
 def generate_live_frames():
     """Yield multipart JPEG frames at <=LIVE_PREVIEW_FPS while live mode is active."""
@@ -1678,7 +1960,10 @@ def run_video_file_loop(capture, fps, total_frames, detector, recognizer, state,
         frame_index += 1
         clip_seconds = frame_index / fps
         if (frame_index - 1) % ANALYSE_EVERY_N_FRAMES == 0:
-            step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True)
+            try:
+                step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True)
+            except Exception:
+                traceback.print_exc(); inc_health("errors"); log_msg("error", "Per-frame exception in file loop", exc_info=True)
             last_merge = run_periodic_merge(clip_seconds, last_merge, state["unknown"], state["clothes"], state["tracks"], (state["last_seen"], state["appear_seen"]))
         if report_progress is not None and (time.time() - last_report) >= UPLOAD_PROGRESS_SECONDS:
             report_progress(min(1.0, frame_index / total_frames) if total_frames > 0 else 0.0)
@@ -1866,10 +2151,10 @@ def activate_mode(mode, source=None):
         stop_live_worker()
         active_mode = mode
         if mode == "upload":
-            set_active_data_dir(UPLOAD_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); check_ffmpeg_on_path()
+            set_active_data_dir(UPLOAD_DATA_DIR); setup_logger(UPLOAD_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); check_ffmpeg_on_path()
         elif mode == "live":
             target_source = (source or "").strip() or VIDEO_SOURCE
-            set_active_data_dir(LIVE_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); start_live_worker(target_source)
+            set_active_data_dir(LIVE_DATA_DIR); setup_logger(LIVE_DATA_DIR); db.init_db(DB_PATH); ensure_data_folders(); start_live_worker(target_source)
         return {"mode": active_mode, "source": get_live_status()["source"]}, 200
 
 @web_app.route("/")
@@ -2005,6 +2290,25 @@ def api_status():
     """Return current upload processing status as JSON."""
     return jsonify(get_upload_status())
 
+@web_app.route("/api/health")
+def api_health():
+    """Return 24/7 health metrics (stream, lag, cards, memory, CPU, disk) as JSON."""
+    with status_lock:
+        m = dict(health_metrics)
+    stream = get_live_status()
+    known_n, unk_n = db.count_people_by_kind(DB_PATH) if os.path.exists(DB_PATH) else (0, 0)
+    uptime = round(time.time() - m["started_at"], 1) if m["started_at"] > 0 else 0.0
+    disk_b = data_dir_size_bytes(DATA_FOLDER) if os.path.isdir(DATA_FOLDER) else 0
+    return jsonify({
+        "status": "ok" if stream["state"] in ("idle", "running") else stream["state"],
+        "mode": active_mode, "stream": stream, "uptime_seconds": uptime,
+        "fps": m["fps"], "analysed_fps": m["analysed_fps"], "lag_seconds": m["lag"],
+        "tracks": m["tracks"], "cards": known_n + unk_n, "known": known_n, "unknown": unk_n,
+        "reconnects": m["reconnects"], "stalls": m["stalls"], "errors": m["errors"],
+        "cpu_percent": round(read_cpu_core_pct(), 1), "memory_mb": round(read_memory_mb(), 1),
+        "disk_bytes": disk_b, "disk_mb": round(disk_b / float(BYTES_PER_MB), 2),
+    })
+
 @web_app.route("/api/upload", methods=["POST"])
 def api_upload():
     """Accept a multipart 'video' upload and process it in the background."""
@@ -2079,11 +2383,25 @@ def serve_image(image_name):
     """Serve saved face crops, clothes crops, and full frames from the active data folder."""
     return send_from_directory(DATA_FOLDER, image_name)
 
+def handle_shutdown_signal(signum, frame):
+    """Stop live processing cleanly when SIGINT or SIGTERM arrives."""
+    log_msg("info", f"Shutdown signal {signum} received; saving open visits.")
+    stop_live_worker()
+    raise SystemExit(0)
+
 def start_server(mode="choose"):
-    """Initialize selected server mode ('choose', 'live', or 'upload') and start Flask."""
+    """Initialize server mode, install signal handlers, and run Flask cleanly."""
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, handle_shutdown_signal)
+        signal.signal(signal.SIGTERM, handle_shutdown_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, handle_shutdown_signal)
     activate_mode(mode)
     print(f"Open http://{WEB_HOST}:{WEB_PORT} in your browser.")
-    web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
+    try:
+        web_app.run(host=WEB_HOST, port=WEB_PORT, threaded=True)
+    finally:
+        stop_live_worker(); db.checkpoint_wal(DB_PATH); close_logger()
 
 def get_cpu_model():
     """Return the CPU model string from Windows registry or platform.processor()."""

@@ -1,9 +1,11 @@
 import os
 import shutil
 import sqlite3
+import time
 import numpy as np
 
 _data_dir = "data"
+SQLITE_TIMEOUT_SECONDS = 10.0
 
 def set_data_dir(data_dir):
     """Set the active data directory used by all database helpers."""
@@ -19,30 +21,45 @@ def get_db_path(db_path=None):
     return db_path or os.path.join(_data_dir, "app.db")
 
 def open_connection(db_path=None):
-    """Open a fresh SQLite connection so each thread stays safe."""
+    """Open a fresh SQLite connection with busy timeout so threads stay safe."""
     resolved_path = get_db_path(db_path)
     folder = os.path.dirname(resolved_path)
     if folder:
         os.makedirs(folder, exist_ok=True)
-    return sqlite3.connect(resolved_path)
+    conn = sqlite3.connect(resolved_path, timeout=SQLITE_TIMEOUT_SECONDS)
+    conn.execute("PRAGMA busy_timeout = 10000")
+    return conn
 
 def create_tables(cursor):
-    """Create the SQLite tables and unique Known-name index if missing."""
+    """Create the SQLite tables and indexes, adding new columns when upgrading."""
     cursor.execute("CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, crop_path TEXT, clothes_crop_path TEXT DEFAULT '')")
-    cols = [row[1] for row in cursor.execute("PRAGMA table_info(people)").fetchall()]
-    if "clothes_crop_path" not in cols:
+    if "clothes_crop_path" not in [row[1] for row in cursor.execute("PRAGMA table_info(people)").fetchall()]:
         cursor.execute("ALTER TABLE people ADD COLUMN clothes_crop_path TEXT DEFAULT ''")
     # Enforce one row per Known folder name so restarts can never create duplicates.
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_people_known_name ON people(name) WHERE kind = 'known'")
     # Store source ('face' or 'clothes') because face and clothes vectors have different lengths.
     cursor.execute("CREATE TABLE IF NOT EXISTS fingerprints (person_id INTEGER, source TEXT DEFAULT 'face', vector BLOB)")
-    cursor.execute("CREATE TABLE IF NOT EXISTS appearances (id INTEGER PRIMARY KEY, person_id INTEGER, clip_seconds REAL, frame_path TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS appearances (id INTEGER PRIMARY KEY, person_id INTEGER, clip_seconds REAL, frame_path TEXT, created_at REAL DEFAULT 0)")
+    if "created_at" not in [row[1] for row in cursor.execute("PRAGMA table_info(appearances)").fetchall()]:
+        cursor.execute("ALTER TABLE appearances ADD COLUMN created_at REAL DEFAULT 0")
     cursor.execute("CREATE TABLE IF NOT EXISTS seen_together (person_a INTEGER, person_b INTEGER, PRIMARY KEY (person_a, person_b))")
 
 def init_db(db_path=None):
-    """Initialize the SQLite database tables if they do not exist yet."""
+    """Initialize SQLite tables and enable WAL mode for concurrent reads and writes."""
     conn = open_connection(db_path)
     create_tables(conn.cursor())
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.commit()
+    conn.close()
+
+def checkpoint_wal(db_path=None):
+    """Flush and truncate the SQLite WAL file cleanly before shutdown."""
+    resolved = get_db_path(db_path)
+    if not os.path.exists(resolved):
+        return
+    conn = open_connection(resolved)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.commit()
     conn.close()
 
@@ -139,7 +156,7 @@ def add_appearance(db_path, person_id, clip_seconds, frame_path):
     """Record one appearance of a person at clip_seconds and return its id."""
     conn = open_connection(db_path)
     cursor = conn.cursor()
-    cursor.execute("INSERT INTO appearances (person_id, clip_seconds, frame_path) VALUES (?, ?, ?)", (person_id, clip_seconds, frame_path))
+    cursor.execute("INSERT INTO appearances (person_id, clip_seconds, frame_path, created_at) VALUES (?, ?, ?, ?)", (person_id, clip_seconds, frame_path, time.time()))
     appearance_id = cursor.lastrowid
     conn.commit()
     conn.close()
@@ -250,5 +267,53 @@ def merge_people(db_path, keep_id, drop_id):
     cur.execute("UPDATE appearances SET person_id = ? WHERE person_id = ?", (keep_id, drop_id))
     cur.execute("DELETE FROM seen_together WHERE person_a = ? OR person_b = ?", (drop_id, drop_id))
     cur.execute("DELETE FROM people WHERE id = ?", (drop_id,))
+    conn.commit()
+    conn.close()
+
+def count_people_by_kind(db_path):
+    """Return (known_count, unknown_count) from SQLite people table."""
+    conn = open_connection(db_path)
+    rows = conn.cursor().execute("SELECT kind, COUNT(*) FROM people GROUP BY kind").fetchall()
+    conn.close()
+    counts = dict(rows)
+    return int(counts.get("known", 0)), int(counts.get("unknown", 0))
+
+def delete_old_appearances(db_path, cutoff_ts):
+    """Delete appearances older than cutoff_ts and return their saved frame paths."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    rows = cur.execute("SELECT frame_path FROM appearances WHERE created_at > 0 AND created_at < ?", (cutoff_ts,)).fetchall()
+    cur.execute("DELETE FROM appearances WHERE created_at > 0 AND created_at < ?", (cutoff_ts,))
+    conn.commit()
+    conn.close()
+    return [r[0] for r in rows if r[0]]
+
+def list_unknown_retention_candidates(db_path):
+    """Return [(id, crop_path, clothes_crop_path, last_created)] for all Unknowns."""
+    conn = open_connection(db_path)
+    rows = conn.cursor().execute(
+        "SELECT p.id, p.crop_path, COALESCE(p.clothes_crop_path, ''), COALESCE(MAX(a.created_at), 0) AS last_ts "
+        "FROM people p LEFT JOIN appearances a ON p.id = a.person_id "
+        "WHERE p.kind = 'unknown' GROUP BY p.id ORDER BY last_ts ASC, p.id ASC"
+    ).fetchall()
+    conn.close()
+    return rows
+
+def list_oldest_appearance_frames(db_path, limit=50):
+    """Return oldest [(appearance_id, frame_path)] rows with non-empty frame_path."""
+    conn = open_connection(db_path)
+    rows = conn.cursor().execute(
+        "SELECT id, frame_path FROM appearances WHERE frame_path != '' ORDER BY created_at ASC, id ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+def clear_appearance_frames(db_path, appearance_ids):
+    """Clear frame_path for deleted snapshot files so rows no longer point to missing files."""
+    if not appearance_ids:
+        return
+    conn = open_connection(db_path)
+    conn.executemany("UPDATE appearances SET frame_path = '' WHERE id = ?", [(aid,) for aid in appearance_ids])
     conn.commit()
     conn.close()

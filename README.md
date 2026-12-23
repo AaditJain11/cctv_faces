@@ -278,3 +278,24 @@ Streamed `test_crowd3.mp4` (`80.6s`, 3x `P2E_S5_C1.1`) in a continuous `-re -str
 | **S14d** | Off-angle `test3.mp4`, 3-pass `test_crowd3.mp4`, `confirm` sweep, and 10-min RTSP `[HEALTH]` check | Pass |
 | **U1** | `--live` / `--upload` CLI modes, `data_upload/`, `process_video_file`, clothes crops, `/api/upload` & `/api/status` | Pass |
 | **U2** | Single-page upload UI in `index.html` (XHR progress, live status/gallery, filters, `mm:ss` jump, error states) | Pass |
+
+## 10. Running 24/7 on Windows (Task Scheduler)
+To auto-start live mode on boot and restart cleanly after crashes:
+1. Open **Task Scheduler** -> **Create Task...**
+2. **General**: name it `CCTV-Faces-Live`, select **Run whether user is logged on or not** (or run under your user account so the local `D:\` drive and OpenCV/FFmpeg environment stay accessible).
+3. **Triggers**: **New...** -> **At startup**.
+4. **Actions**: **New...** -> **Start a program**:
+   - **Program/script**: your Python executable (e.g., `C:\Users\aadit\AppData\Local\Python\bin\python.exe`)
+   - **Add arguments**: `app.py --live`
+   - **Start in**: `D:\cctv-faces`
+5. **Settings**: check **If the task fails, restart every: 1 minute** (with `Restart up to: 999 times`), and uncheck **Stop the task if it runs longer than 3 days**.
+
+CLI alternative (run from an elevated Command Prompt):
+```bat
+schtasks /create /tn "CCTV-Faces-Live" /tr "cmd /c cd /d D:\cctv-faces && C:\Users\aadit\AppData\Local\Python\bin\python.exe app.py --live" /sc ONSTART /f
+```
+
+Runtime health and logs:
+- Rotating logs: `data/app.log` (`5 MB` max, `3` backups)
+- Health JSON endpoint: `GET http://127.0.0.1:5000/api/health`
+- Retention policy (`app.py`): deletes Unknown data older than `RETENTION_DAYS = 7` and oldest Unknown cards/frames once `data/` reaches `DATA_LIMIT_GB = 20.0`, while always preserving Known people.
