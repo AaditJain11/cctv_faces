@@ -2,6 +2,8 @@ import os
 import cv2
 import numpy as np
 
+_index_cache = {}
+
 def load_models(detector_path, recognizer_path, detect_score, dnn_threads=0):
     """Load YuNet and SFace models or stop with a clear message if missing."""
     if dnn_threads > 0:
@@ -179,6 +181,117 @@ def best_match(fingerprint, people):
             best_name = person_name
 
     return best_name, best_score
+
+def normalize_rows(vectors):
+    """Stack float32 vectors into a row-normalised (N, D) NumPy matrix."""
+    if not vectors:
+        return np.empty((0, 0), dtype=np.float32)
+    mat = np.asarray(vectors, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms = np.where(norms > 0.0, norms, 1.0).astype(np.float32)
+    return (mat / norms).astype(np.float32)
+
+def invalidate_index(people_with_ids):
+    """Clear the cached NumPy matrix when people_with_ids is rewritten in place."""
+    _index_cache.pop(id(people_with_ids), None)
+
+def build_fp_index(people_with_ids):
+    """Build and cache (ids_array, names_list, norm_matrix) for vectorised lookup."""
+    if not people_with_ids:
+        entry = (np.empty(0, dtype=np.int64), [], np.empty((0, 0), dtype=np.float32))
+    else:
+        ids = np.array([p[0] for p in people_with_ids], dtype=np.int64)
+        names = [p[1] for p in people_with_ids]
+        mat = normalize_rows([p[2] for p in people_with_ids])
+        entry = (ids, names, mat)
+    _index_cache[id(people_with_ids)] = entry
+    return entry
+
+def get_fp_index(people_with_ids):
+    """Return synced (ids, names, norm_matrix), extending incrementally on appends."""
+    cached = _index_cache.get(id(people_with_ids))
+    if cached is None or len(people_with_ids) < len(cached[1]):
+        return build_fp_index(people_with_ids)
+    ids, names, mat = cached
+    n_old, n_new = len(names), len(people_with_ids)
+    if n_old == n_new:
+        return cached
+    tail = people_with_ids[n_old:]
+    new_ids = np.concatenate([ids, np.array([p[0] for p in tail], dtype=np.int64)])
+    new_names = names + [p[1] for p in tail]
+    tail_mat = normalize_rows([p[2] for p in tail])
+    new_mat = np.vstack([mat, tail_mat]) if mat.size else tail_mat
+    entry = (new_ids, new_names, new_mat)
+    _index_cache[id(people_with_ids)] = entry
+    return entry
+
+def similarity_scores(fingerprint, people_with_ids):
+    """Return (ids_array, names_list, 1D cosine_scores) via one matrix multiply."""
+    ids, names, mat = get_fp_index(people_with_ids)
+    if mat.size == 0:
+        return ids, names, np.empty(0, dtype=np.float32)
+    norm = float(np.linalg.norm(fingerprint))
+    if norm == 0.0:
+        return ids, names, np.zeros(len(names), dtype=np.float32)
+    q = (np.asarray(fingerprint, dtype=np.float32) / norm)
+    return ids, names, mat @ q
+
+def matrix_best_match(fingerprint, people_with_ids):
+    """Return (best_id, best_name, best_score) using vectorised cosine lookup."""
+    ids, names, scores = similarity_scores(fingerprint, people_with_ids)
+    if scores.size == 0:
+        return None, None, 0.0
+    idx = int(np.argmax(scores))
+    score = float(scores[idx])
+    return (int(ids[idx]), names[idx], score) if score > 0.0 else (None, None, 0.0)
+
+def matrix_person_max(fingerprint, person_id, people_with_ids):
+    """Return maximum cosine score for person_id via vectorised mask."""
+    ids, _, scores = similarity_scores(fingerprint, people_with_ids)
+    if scores.size == 0:
+        return 0.0
+    mask = ids == person_id
+    return max(0.0, float(scores[mask].max())) if np.any(mask) else 0.0
+
+def matrix_top2_known(fingerprint, known_people):
+    """Return (best_id, best_name, best_score, second_best) across distinct people."""
+    ids, names, scores = similarity_scores(fingerprint, known_people)
+    if scores.size == 0:
+        return None, None, 0.0, 0.0
+    best_by_pid, pname_by_pid = {}, {}
+    for pid, name, sc in zip(ids.tolist(), names, scores.tolist()):
+        pname_by_pid[pid] = name
+        if pid not in best_by_pid or sc > best_by_pid[pid]:
+            best_by_pid[pid] = sc
+    ranked = sorted(best_by_pid.items(), key=lambda x: x[1], reverse=True)
+    best_id, best_sc = ranked[0]
+    sec_sc = ranked[1][1] if len(ranked) > 1 else 0.0
+    return best_id, pname_by_pid[best_id], best_sc, sec_sc
+
+def matrix_person_count(person_id, people_with_ids):
+    """Return number of stored fingerprints for person_id using cached ID array."""
+    ids, _, _ = get_fp_index(people_with_ids)
+    return int(np.count_nonzero(ids == person_id)) if ids.size else 0
+
+def candidate_merge_pairs(averaged_items, recent_count, threshold):
+    """Return sorted (keep_idx, drop_idx, score) pairs above threshold via matrix dot."""
+    if len(averaged_items) < 2:
+        return []
+    mat = normalize_rows([item[2] for item in averaged_items])
+    n = len(averaged_items)
+    start = max(0, n - recent_count) if recent_count > 0 and recent_count < n else 0
+    sim = mat[start:] @ mat.T
+    rows, cols = np.where(sim >= threshold)
+    seen, pairs = set(), []
+    for r_off, c in zip(rows.tolist(), cols.tolist()):
+        g = start + r_off
+        if g != c:
+            pair = (c, g) if c < g else (g, c)
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append((pair[0], pair[1], float(sim[r_off, c])))
+    pairs.sort(key=lambda x: (x[0], x[1]))
+    return pairs
 
 if __name__ == "__main__":
     detector_file = os.path.join("models", "face_detection_yunet_2026may.onnx")

@@ -153,6 +153,20 @@ MAX_FINGERPRINTS_PER_FRAME = 4
 MERGE_EVERY_SECONDS = 30
 MERGE_THRESHOLD = 0.60
 NEW_APPEARANCE_GAP_SECONDS = 5
+# Maximum active face tracks held in memory at once.
+MAX_ACTIVE_TRACKS = 32
+# Maximum Unknown people kept in the in-memory vectorised lookup matrix.
+MAX_IN_MEMORY_UNKNOWNS = 5000
+# Maximum recent Unknown people retained in in-memory clothes matching.
+MAX_CLOTHES_PEOPLE = 500
+# Maximum entries retained in per-frame time caches and pending update queues.
+MAX_CACHE_ENTRIES = 2000
+# Maximum rows retained in SQLite seen_together table.
+MAX_SEEN_TOGETHER_ROWS = 50000
+# Most recent Unknowns compared against all Unknowns during periodic 30s merges.
+MERGE_RECENT_UNKNOWNS = 200
+# Interval in seconds between full all-pairs Unknown merge passes.
+NIGHTLY_MERGE_SECONDS = 86400
 
 # --- Unknown people ---
 # Near S10a same-person p10 (0.5003) and below Known 0.45; different-person max (0.8067) is a 1-pair outlier.
@@ -382,48 +396,20 @@ def sync_known_people_to_db(known_folder, detector, recognizer):
     return known_people
 
 def best_person_match(fingerprint, people_with_ids):
-    """Find the closest (person_id, name, score) from [(id, name, vector), ...]."""
-    best_id, best_name, best_score = None, None, 0.0
-    for person_id, person_name, stored_fingerprint in people_with_ids:
-        score = faces.cosine_score(fingerprint, stored_fingerprint)
-        if score > best_score:
-            best_id, best_name, best_score = person_id, person_name, score
-    return best_id, best_name, best_score
+    """Find the closest (person_id, name, score) using vectorised cosine lookup."""
+    return faces.matrix_best_match(fingerprint, people_with_ids)
 
 def best_score_for_person(fingerprint, person_id, people_with_ids):
-    """Return the highest cosine score for one specific person_id."""
-    best_score = 0.0
-    for existing_id, _, stored_fingerprint in people_with_ids:
-        if existing_id == person_id:
-            best_score = max(best_score, faces.cosine_score(fingerprint, stored_fingerprint))
-    return best_score
+    """Return the highest cosine score for one person_id via NumPy matrix lookup."""
+    return faces.matrix_person_max(fingerprint, person_id, people_with_ids)
 
 def best_known_match(fingerprint, known_people):
-    """Return (best_id, best_name, best_score, second_best_score) across distinct Known people."""
-    scores_by_person, names_by_person = {}, {}
-    for person_id, person_name, stored_fingerprint in known_people:
-        names_by_person[person_id] = person_name
-        score = faces.cosine_score(fingerprint, stored_fingerprint)
-        if person_id not in scores_by_person or score > scores_by_person[person_id]:
-            scores_by_person[person_id] = score
-    ranked = sorted(scores_by_person.items(), key=get_second_item, reverse=True)
-    if not ranked:
-        return None, None, 0.0, 0.0
-    best_id, best_score = ranked[0]
-    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
-    return best_id, names_by_person[best_id], best_score, second_score
-
-def get_second_item(pair):
-    """Return the score element of a (person_id, score) pair for sorting."""
-    return pair[1]
+    """Return (best_id, best_name, best_score, second_best_score) across Known people."""
+    return faces.matrix_top2_known(fingerprint, known_people)
 
 def count_person_fingerprints(person_id, people_with_ids):
     """Return how many stored fingerprints currently belong to person_id."""
-    count = 0
-    for existing_id, _, _ in people_with_ids:
-        if existing_id == person_id:
-            count = count + 1
-    return count
+    return faces.matrix_person_count(person_id, people_with_ids)
 
 def maybe_add_unknown_fingerprint(person_id, person_name, fingerprint, score, unknown_people):
     """Save a new-look face fingerprint (below NEW_LOOK_BELOW) for an Unknown up to the limit."""
@@ -603,7 +589,7 @@ def max_missed_for(every_n):
     return max(1, round(TRACK_MAX_MISSED_FRAMES / every_n))
 
 def prune_missed_tracks(tracks, matched_indices, max_missed):
-    """Advance unmatched tracks by velocity and drop tracks missing too long."""
+    """Advance unmatched tracks, drop stale ones, and cap at MAX_ACTIVE_TRACKS."""
     kept_tracks = []
     for index, track in enumerate(tracks):
         if index not in matched_indices:
@@ -612,6 +598,8 @@ def prune_missed_tracks(tracks, matched_indices, max_missed):
             track["box"] = [track["box"][0] + vx, track["box"][1] + vy, track["box"][2], track["box"][3]]
         if track["missed_frames"] <= max_missed:
             kept_tracks.append(track)
+    if len(kept_tracks) > MAX_ACTIVE_TRACKS:
+        kept_tracks = sorted(kept_tracks, key=lambda t: t["hits"], reverse=True)[:MAX_ACTIVE_TRACKS]
     tracks[:] = kept_tracks
 
 def join_existing_unknown(averaged_face, averaged_clothes, unknown_people, unknown_clothes, unknown_last_seen, clip_seconds, use_clothes):
@@ -756,18 +744,16 @@ def apply_merge_in_memory(keep_id, keep_name, drop_id, unknown_people, unknown_c
     """Reassign in-memory fingerprints and active tracks from drop_id to keep_id."""
     unknown_people[:] = [(keep_id if p == drop_id else p, keep_name if p == drop_id else n, v) for p, n, v in unknown_people]
     unknown_clothes[:] = [(keep_id if p == drop_id else p, keep_name if p == drop_id else n, v) for p, n, v in unknown_clothes]
+    faces.invalidate_index(unknown_people); faces.invalidate_index(unknown_clothes)
     for track in tracks:
         if track["person_id"] == drop_id:
             track["person_id"], track["person_name"] = keep_id, keep_name
 
-def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clothes, tracks):
-    """Merge drop_item into keep_item when cosine >= MERGE_THRESHOLD and never seen together."""
-    keep_id, keep_name, keep_vec = keep_item
-    drop_id, drop_name, drop_vec = drop_item
+def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clothes, tracks, score):
+    """Merge drop_item into keep_item when never seen together in SQLite."""
+    keep_id, keep_name, _ = keep_item
+    drop_id, drop_name, _ = drop_item
     if (keep_id, drop_id) in seen_pairs:
-        return False
-    score = faces.cosine_score(keep_vec, drop_vec)
-    if score < MERGE_THRESHOLD:
         return False
     t0 = time.perf_counter()
     db.merge_people(DB_PATH, keep_id, drop_id)
@@ -776,19 +762,20 @@ def merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clo
     print(f"Merged {drop_name} into {keep_name} (score={score:.2f})")
     return True
 
-def maybe_merge_unknowns(unknown_people, unknown_clothes, tracks):
-    """Merge similar Unknown cards never seen together and return [(keep_name, drop_name)]."""
+def maybe_merge_unknowns(unknown_people, unknown_clothes, tracks, recent_only=True):
+    """Merge matching Unknown cards via matrix lookup and prune bounded seen_together."""
     t0 = time.perf_counter()
     seen_pairs = db.list_seen_together(DB_PATH)
     prof_add("database", time.perf_counter() - t0); prof_inc("db_conns")
-    avgs, dropped, merges = average_unknown_vectors(unknown_people), set(), []
-    for i, keep_item in enumerate(avgs):
-        if keep_item[0] in dropped:
-            continue
-        for drop_item in avgs[i + 1:]:
-            if drop_item[0] not in dropped and merge_if_match(keep_item, drop_item, seen_pairs, unknown_people, unknown_clothes, tracks):
-                dropped.add(drop_item[0])
-                merges.append((keep_item[1], drop_item[1], faces.cosine_score(keep_item[2], drop_item[2])))
+    if len(seen_pairs) > MAX_SEEN_TOGETHER_ROWS:
+        db.prune_seen_together(DB_PATH, MAX_SEEN_TOGETHER_ROWS)
+    avgs = average_unknown_vectors(unknown_people)
+    candidates = faces.candidate_merge_pairs(avgs, MERGE_RECENT_UNKNOWNS if recent_only else 0, MERGE_THRESHOLD)
+    dropped, merges = set(), []
+    for ki, di, sc in candidates:
+        k_item, d_item = avgs[ki], avgs[di]
+        if k_item[0] not in dropped and d_item[0] not in dropped and merge_if_match(k_item, d_item, seen_pairs, unknown_people, unknown_clothes, tracks, sc):
+            dropped.add(d_item[0]); merges.append((k_item[1], d_item[1], sc))
     return merges
 
 def select_fp_tracks(detected_faces, face_tracks, overlapping):
@@ -1588,10 +1575,39 @@ def run_video_thread(source, stop_event=None):
         traceback.print_exc()
         set_live_status(state="error", source=source, error=str(exc))
 
-def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks):
-    """Trigger Unknown gallery cleanup once every MERGE_EVERY_SECONDS."""
+def prune_time_dict(cache, now_s, max_age):
+    """Drop stale entries older than max_age and bound size at MAX_CACHE_ENTRIES."""
+    for k in [k for k, t in cache.items() if abs(now_s - t) > max_age]:
+        del cache[k]
+    if len(cache) > MAX_CACHE_ENTRIES:
+        keep_keys = sorted(cache, key=cache.get, reverse=True)[:MAX_CACHE_ENTRIES]
+        kept = {k: cache[k] for k in keep_keys}
+        cache.clear(); cache.update(kept)
+
+def cap_unique_people_list(items, max_people):
+    """Keep at most max_people most-recent unique person IDs in an in-memory vector list."""
+    seen, keep_ids = [], set()
+    for pid, _, _ in reversed(items):
+        if pid not in keep_ids:
+            keep_ids.add(pid); seen.append(pid)
+            if len(seen) >= max_people:
+                break
+    if len({p[0] for p in items}) > len(keep_ids):
+        items[:] = [row for row in items if row[0] in keep_ids]
+        faces.invalidate_index(items)
+
+def run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks, caches=None):
+    """Trigger recent/nightly Unknown merges and bound runtime memory caches."""
+    if clip_seconds < last_merge:
+        last_merge = 0.0
     if clip_seconds - last_merge >= MERGE_EVERY_SECONDS:
-        maybe_merge_unknowns(unknown_people, unknown_clothes, tracks)
+        full_due = (clip_seconds // NIGHTLY_MERGE_SECONDS) > (last_merge // NIGHTLY_MERGE_SECONDS)
+        maybe_merge_unknowns(unknown_people, unknown_clothes, tracks, recent_only=not full_due)
+        if caches is not None:
+            prune_time_dict(caches[0], clip_seconds, CLOTHES_MEMORY_SECONDS)
+            prune_time_dict(caches[1], clip_seconds, NEW_APPEARANCE_GAP_SECONDS)
+        cap_unique_people_list(unknown_clothes, MAX_CLOTHES_PEOPLE)
+        cap_unique_people_list(unknown_people, MAX_IN_MEMORY_UNKNOWNS)
         return clip_seconds
     return last_merge
 
@@ -1633,7 +1649,7 @@ def video_loop(source, stop_event=None):
         if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
             apply_live_updates(known_people, unknown_people, unknown_clothes, tracks)
             handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state, False)
-            last_merge = run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks)
+            last_merge = run_periodic_merge(time.time() - stream_start, last_merge, unknown_people, unknown_clothes, tracks, (unknown_seen, last_seen))
             last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
         fps_count, window_start, fps = report_fps(fps_count + 1, window_start, fps)
         last_pv_t, jpeg = render_preview_if_due(frame, tracks, fps, time.time(), last_pv_t, has_live_viewers())
@@ -1663,7 +1679,7 @@ def run_video_file_loop(capture, fps, total_frames, detector, recognizer, state,
         clip_seconds = frame_index / fps
         if (frame_index - 1) % ANALYSE_EVERY_N_FRAMES == 0:
             step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True)
-            last_merge = run_periodic_merge(clip_seconds, last_merge, state["unknown"], state["clothes"], state["tracks"])
+            last_merge = run_periodic_merge(clip_seconds, last_merge, state["unknown"], state["clothes"], state["tracks"], (state["last_seen"], state["appear_seen"]))
         if report_progress is not None and (time.time() - last_report) >= UPLOAD_PROGRESS_SECONDS:
             report_progress(min(1.0, frame_index / total_frames) if total_frames > 0 else 0.0)
             last_report = time.time()
@@ -1682,7 +1698,9 @@ def process_video_file(path, report_progress=None):
     finally:
         capture.release()
     state["tracks"].clear(); state["appear_seen"].clear(); state["last_seen"].clear()
-    maybe_merge_unknowns(state["unknown"], state["clothes"], state["tracks"])
+    maybe_merge_unknowns(state["unknown"], state["clothes"], state["tracks"], recent_only=False)
+    for lst in (state["known"], state["unknown"], state["clothes"]):
+        faces.invalidate_index(lst)
     if report_progress is not None:
         report_progress(1.0)
 
@@ -1938,6 +1956,8 @@ def queue_live_update(action, drop_id, keep_id, name):
     """Enqueue an in-memory promotion or removal for the running live loop."""
     with status_lock:
         pending_live_updates.append((action, drop_id, keep_id, name))
+        if len(pending_live_updates) > MAX_CACHE_ENTRIES:
+            del pending_live_updates[:-MAX_CACHE_ENTRIES]
 
 def apply_live_promotion(drop_id, keep_id, new_name, known_people, unknown_people, unknown_clothes, tracks):
     """Move an Unknown's embeddings and active tracks into known_people in memory."""
@@ -1945,6 +1965,7 @@ def apply_live_promotion(drop_id, keep_id, new_name, known_people, unknown_peopl
     known_people.extend(moved)
     unknown_people[:] = [item for item in unknown_people if item[0] != drop_id]
     unknown_clothes[:] = [item for item in unknown_clothes if item[0] != drop_id]
+    faces.invalidate_index(unknown_people); faces.invalidate_index(unknown_clothes)
     for track in tracks:
         if track["person_id"] == drop_id:
             track["person_id"], track["person_name"], track["is_known"] = keep_id, new_name, True
@@ -1959,6 +1980,7 @@ def apply_live_updates(known_people, unknown_people, unknown_clothes, tracks):
             apply_live_promotion(drop_id, keep_id, name, known_people, unknown_people, unknown_clothes, tracks)
         elif action == "remove_known":
             known_people[:] = [item for item in known_people if item[0] != drop_id]
+            faces.invalidate_index(known_people)
             for track in tracks:
                 if track["person_id"] == drop_id:
                     reset_track_identity(track)
@@ -2107,7 +2129,7 @@ def run_profile_loop(capture, fps, detector, recognizer, state, preview=False):
         if (video_frames - 1) % ANALYSE_EVERY_N_FRAMES == 0:
             analysed_frames += 1
             step_frame_pipeline(frame, clip_s, detector, recognizer, state, draw=False, save_appearances=True)
-            last_merge = run_periodic_merge(clip_s, last_merge, state["unknown"], state["clothes"], state["tracks"])
+            last_merge = run_periodic_merge(clip_s, last_merge, state["unknown"], state["clothes"], state["tracks"], (state["last_seen"], state["appear_seen"]))
         last_pv_t, _ = render_preview_if_due(frame, state["tracks"], 0.0, clip_s, last_pv_t, preview)
     return video_frames, analysed_frames
 

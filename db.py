@@ -231,6 +231,16 @@ def list_seen_together(db_path):
     conn.close()
     return {(row[0], row[1]) for row in rows}
 
+def prune_seen_together(db_path, max_rows):
+    """Keep only the newest max_rows rows in seen_together so the table stays bounded."""
+    conn = open_connection(db_path)
+    conn.cursor().execute(
+        "DELETE FROM seen_together WHERE rowid NOT IN (SELECT rowid FROM seen_together ORDER BY rowid DESC LIMIT ?)",
+        (max_rows,),
+    )
+    conn.commit()
+    conn.close()
+
 def merge_people(db_path, keep_id, drop_id):
     """Move fingerprints and visits from drop_id to keep_id, then delete drop_id."""
     conn = open_connection(db_path)
