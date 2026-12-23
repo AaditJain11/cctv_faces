@@ -80,6 +80,20 @@ LANDMARK_REFINE_MIN_SCALE = 1.6
 # Number of OpenCV worker threads used for CPU inference (YuNet and SFace).
 DNN_THREADS = 4
 MIN_FACE_PIXELS = 40
+
+# --- Motion ---
+# Width of greyscale thumbnail used for cheap motion gating before YuNet runs.
+MOTION_THUMB_WIDTH = 160
+# Per-pixel intensity change in thumbnail needed to mark a pixel as moving.
+MOTION_PIXEL_DELTA = 25
+# Minimum fraction of moving thumbnail pixels required to trigger full-rate detection.
+MOTION_MIN_FRACTION = 0.002
+# Seconds to keep full-rate detection active after motion stops.
+MOTION_HOLD_SECONDS = 2.0
+# Interval in seconds for safety-refresh YuNet detection while a scene stays idle.
+IDLE_DETECT_EVERY_SECONDS = 1.0
+# Changed thumbnail fraction treated as a lighting flash or camera cut to re-calibrate.
+GLOBAL_CHANGE_FRACTION = 0.6
 GOOD_DETECT_SCORE = 0.9
 GOOD_FACE_PIXELS = 60
 GOOD_NOSE_OFFSET_RATIO = 0.25
@@ -810,11 +824,43 @@ def step_one_face(frame, face, track, clip_seconds, recognizer, state, fp_allowe
         hooks["on_face"](hooks["ctx"], frame, face, track, decided_id, fp_dt, pre)
     return decided_id
 
+def make_motion_thumb(frame, thumb_width):
+    """Shrink frame to a small greyscale thumbnail for cheap motion checks."""
+    h, w = frame.shape[:2]
+    thumb_h = max(1, int(round(h * (thumb_width / float(w)))))
+    small = cv2.resize(frame, (thumb_width, thumb_h), interpolation=cv2.INTER_AREA) if w > thumb_width else frame
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+def should_run_detection(frame, clip_seconds, state):
+    """Return True when active tracks, recent motion, or 1s idle refresh requires YuNet."""
+    t0 = time.perf_counter()
+    m = state.setdefault("motion", {"prev": None, "hold_until": -1.0, "last_det": -1.0, "last_t": 0.0})
+    if clip_seconds < m["last_t"]:
+        m["hold_until"], m["last_det"] = -1.0, -1.0
+    m["last_t"] = clip_seconds
+    thumb = make_motion_thumb(frame, MOTION_THUMB_WIDTH)
+    prev, m["prev"] = m["prev"], thumb
+    frac = float(np.mean(cv2.absdiff(thumb, prev) >= MOTION_PIXEL_DELTA)) if prev is not None else 0.0
+    if prev is not None and MOTION_MIN_FRACTION <= frac < GLOBAL_CHANGE_FRACTION:
+        m["hold_until"] = clip_seconds + MOTION_HOLD_SECONDS
+    due = (prev is None) or bool(state["tracks"]) or (clip_seconds <= m["hold_until"]) or (clip_seconds - m["last_det"] >= IDLE_DETECT_EVERY_SECONDS)
+    if due:
+        m["last_det"] = clip_seconds
+    prof_add("motion", time.perf_counter() - t0)
+    return due
+
+def detect_if_needed(frame, clip_seconds, detector, state):
+    """Run YuNet when motion gate allows, returning (detected_faces, detect_dt)."""
+    if not should_run_detection(frame, clip_seconds, state):
+        return [], 0.0
+    t0 = time.perf_counter()
+    found = faces.detect_faces(detector, frame, MIN_FACE_PIXELS, DETECT_MAX_WIDTH, LANDMARK_REFINE_PAD, LANDMARK_REFINE_MIN_SCALE)
+    detect_dt = time.perf_counter() - t0; prof_add("detect", detect_dt)
+    return found, detect_dt
+
 def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=False, save_appearances=True, hooks=None):
     """Run one shared detect-track-match-prune pipeline step for live, upload, and measure."""
-    t0 = time.perf_counter()
-    detected_faces = faces.detect_faces(detector, frame, MIN_FACE_PIXELS, DETECT_MAX_WIDTH, LANDMARK_REFINE_PAD, LANDMARK_REFINE_MIN_SCALE)
-    detect_dt = time.perf_counter() - t0; prof_add("detect", detect_dt)
+    detected_faces, detect_dt = detect_if_needed(frame, clip_seconds, detector, state)
     face_tracks, matched_indices, overlapping, fp_allowed = track_assign_step(detected_faces, state["tracks"])
     if hooks and "on_detect" in hooks:
         hooks["on_detect"](hooks["ctx"], detected_faces, detect_dt, overlapping)
@@ -829,9 +875,11 @@ def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=F
     prof_add("track", time.perf_counter() - t_pr)
     return detected_faces, face_tracks, matched_indices
 
-def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds):
+def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds, motion_state=None):
     """Detect faces, track them across frames, and record appearances once decided."""
     state = {"known": known_people, "unknown": unknown_people, "clothes": unknown_clothes, "last_seen": unknown_last_seen, "appear_seen": last_seen_seconds, "tracks": tracks, "every_n": ANALYSE_EVERY_N_FRAMES}
+    if motion_state is not None:
+        state["motion"] = motion_state
     step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=True, save_appearances=True)
 
 def load_xml_groundtruth(xml_path):
@@ -1527,7 +1575,7 @@ def maybe_print_health(start_t, last_h, h_count, frame_t, tracks):
 def video_loop(source, stop_event=None):
     """Run face recognition in the background and update the latest JPEG frame."""
     detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source, stop_event)
-    stream_start, last_seen, unknown_seen, tracks = time.time(), {}, {}, []
+    stream_start, last_seen, unknown_seen, tracks, motion_state = time.time(), {}, {}, [], {}
     fps_count, window_start, fps, raw_count, last_merge, last_h, h_count = 0, time.time(), 0.0, 0, 0.0, time.time(), 0
     while not stream_ended and (stop_event is None or not stop_event.is_set()):
         frame, frame_t, _ = next_raw_frame()
@@ -1537,7 +1585,7 @@ def video_loop(source, stop_event=None):
         clip_seconds = (time.time() - stream_start) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start)
         if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
             apply_live_updates(known_people, unknown_people, unknown_clothes, tracks)
-            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds)
+            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state)
             last_merge = run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks)
             last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
         else:
