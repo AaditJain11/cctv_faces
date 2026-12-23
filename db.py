@@ -231,6 +231,15 @@ def clear_runtime_data(db_path=None):
     conn.commit()
     conn.close()
 
+def clear_all_tables(db_path=None):
+    """Delete all rows in SQLite tables without unlinking open DB files."""
+    conn = open_connection(db_path)
+    cur = conn.cursor()
+    for table in ("appearances", "seen_together", "fingerprints", "people"):
+        cur.execute(f"DELETE FROM {table}")
+    conn.commit()
+    conn.close()
+
 def add_seen_together(db_path, person_a, person_b):
     """Record two distinct person IDs seen in the same analysed frame."""
     low, high = (person_a, person_b) if person_a < person_b else (person_b, person_a)

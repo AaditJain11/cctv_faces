@@ -2089,6 +2089,17 @@ def validate_upload_request():
         return None, ({"error": "No video file provided in field 'video'."}, 400)
     return validate_upload_file(file_obj)
 
+def clear_upload_storage():
+    """Clear upload SQLite rows and media files without unlinking open DB/log handles."""
+    db.init_db(DB_PATH)
+    db.clear_all_tables(DB_PATH)
+    for sub in ("faces", "frames", "clothes"):
+        shutil.rmtree(os.path.join(UPLOAD_DATA_DIR, sub), ignore_errors=True)
+    for name in os.listdir(UPLOAD_DATA_DIR):
+        if name == UPLOAD_OUTPUT_NAME or name.startswith("original."):
+            remove_file_if_exists(name, UPLOAD_DATA_DIR)
+    ensure_data_folders()
+
 def start_upload_job(file_obj, display_name, ext):
     """Reset upload data, save original.<ext>, start worker thread, and return Flask response."""
     with status_lock:
@@ -2097,7 +2108,7 @@ def start_upload_job(file_obj, display_name, ext):
         upload_status.update({"state": "converting", "progress": 0.0, "display_name": display_name, "duration": 0.0, "error": ""})
     original_path = os.path.join(UPLOAD_DATA_DIR, f"original.{ext}")
     try:
-        db.reset_all(DB_PATH, DATA_FOLDER); ensure_data_folders()
+        clear_upload_storage()
         file_obj.save(original_path)
     except Exception as exc:
         traceback.print_exc()
