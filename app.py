@@ -46,6 +46,12 @@ STATS_EVERY_SECONDS = 60
 READ_WAIT_SECONDS = 0.005
 # Seconds to wait for the live worker thread to stop when switching modes.
 LIVE_STOP_TIMEOUT_SECONDS = 2.0
+# Try D3D11/ANY hardware video decode with CPU fallback (False: CPU FFmpeg is ~3x faster than D3D11 copy-back here).
+USE_HW_DECODE = False
+# Maximum frames per second encoded for /live preview while viewers are connected.
+LIVE_PREVIEW_FPS = 10
+# Maximum pixel width of /live preview frames before JPEG encoding (0 keeps full size).
+LIVE_PREVIEW_MAX_WIDTH = 640
 
 # --- Upload ---
 # Maximum allowed uploaded video file size in megabytes.
@@ -228,6 +234,7 @@ REVIEW_HEADER_HEIGHT = 28
 web_app = Flask(__name__)
 frame_lock = threading.Lock()
 latest_jpeg_bytes = None
+active_live_viewers = 0
 raw_frame_lock = threading.Lock()
 latest_raw_frame = None
 latest_raw_time = 0.0
@@ -291,14 +298,23 @@ def get_clip_duration(clip_file):
     capture.release()
     return max(frame_count / clip_fps, MIN_CLIP_DURATION_SECONDS)
 
+def open_capture_with_backend(source, hw_accel=None):
+    """Open video source via CAP_FFMPEG with optional hardware acceleration setting."""
+    if hw_accel is None:
+        return cv2.VideoCapture(source, cv2.CAP_FFMPEG) if source.startswith("rtsp://") else cv2.VideoCapture(source)
+    return cv2.VideoCapture(source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, hw_accel])
+
 def open_video(source):
-    """Open the video file or RTSP stream, or stop with a clear message if it fails."""
-    capture = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if source.startswith("rtsp://") else cv2.VideoCapture(source)
-    if not capture.isOpened():
-        print(f"Error: could not open video source '{source}'.")
-        print("Start MediaMTX and ffmpeg first." if source.startswith("rtsp://") else f"Make sure {CLIP_FILE} is present.")
-        raise SystemExit(1)
-    return capture
+    """Open video source, trying hardware decode first when enabled with CPU fallback."""
+    attempts = (cv2.VIDEO_ACCELERATION_D3D11, cv2.VIDEO_ACCELERATION_ANY, None) if USE_HW_DECODE else (None,)
+    for hw_accel in attempts:
+        capture = open_capture_with_backend(source, hw_accel)
+        if capture.isOpened():
+            return capture
+        capture.release()
+    print(f"Error: could not open video source '{source}'.")
+    print("Start MediaMTX and ffmpeg first." if source.startswith("rtsp://") else f"Make sure {CLIP_FILE} is present.")
+    raise SystemExit(1)
 
 def save_face_crop(frame, face, person_id):
     """Crop a face from frame, save it under data/faces/, and return its relative path."""
@@ -472,17 +488,18 @@ def maybe_save_appearance(frame, person_id, person_name, clip_seconds, last_seen
         print(f"Saved appearance: {person_name} at {clip_seconds:.1f}s")
     last_seen_seconds[person_id] = clip_seconds
 
-def draw_cached_tracks(frame, tracks):
-    """Draw existing decided or analysing track boxes on skipped non-analysed frames."""
+def draw_cached_tracks(frame, tracks, scale=1.0):
+    """Draw active track boxes and labels on frame scaled by scale."""
     for track in tracks:
         if track["hits"] < TRACK_MIN_HITS:
             continue
+        box = track["box"] if scale == 1.0 else [v * scale for v in track["box"]]
         if track["person_id"] is None:
-            draw_face_label(frame, track["box"], "Analysing", GREY_COLOR)
+            draw_face_label(frame, box, "Analysing", GREY_COLOR)
         elif track["is_known"]:
-            draw_face_label(frame, track["box"], f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR)
+            draw_face_label(frame, box, f"{track['person_name']} ({track['score']:.2f})", KNOWN_COLOR)
         else:
-            draw_face_label(frame, track["box"], track["person_name"], UNKNOWN_COLOR)
+            draw_face_label(frame, box, track["person_name"], UNKNOWN_COLOR)
 
 def draw_fps(frame, frames_per_second):
     """Draw the current frames-per-second number in the top-left corner."""
@@ -875,12 +892,12 @@ def step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=F
     prof_add("track", time.perf_counter() - t_pr)
     return detected_faces, face_tracks, matched_indices
 
-def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds, motion_state=None):
+def handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_last_seen, last_seen_seconds, tracks, clip_seconds, motion_state=None, draw=True):
     """Detect faces, track them across frames, and record appearances once decided."""
     state = {"known": known_people, "unknown": unknown_people, "clothes": unknown_clothes, "last_seen": unknown_last_seen, "appear_seen": last_seen_seconds, "tracks": tracks, "every_n": ANALYSE_EVERY_N_FRAMES}
     if motion_state is not None:
         state["motion"] = motion_state
-    step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=True, save_appearances=True)
+    step_frame_pipeline(frame, clip_seconds, detector, recognizer, state, draw=draw, save_appearances=True)
 
 def load_xml_groundtruth(xml_path):
     """Parse ChokePoint XML into {frame_number: [(person_id, lx, ly, rx, ry), ...]}."""
@@ -1468,14 +1485,44 @@ def run_review_merges(clip_s, last_m, unknown, clothes, tracks, crops_by_id, vis
             visits_by_id[kid] = visits_by_id.get(kid, 0) + visits_by_id.pop(did, 0)
             cards.pop(did, None)
     return clip_s
-def update_latest_jpeg(frame):
-    """Encode frame as JPEG bytes for the /live web stream."""
-    global latest_jpeg_bytes
-    encoded_ok, jpeg_buffer = cv2.imencode(".jpg", frame)
-    if not encoded_ok:
-        return
+def set_live_viewer(delta):
+    """Adjust active /live viewer count safely under frame_lock."""
+    global active_live_viewers
     with frame_lock:
-        latest_jpeg_bytes = jpeg_buffer.tobytes()
+        active_live_viewers = max(0, active_live_viewers + delta)
+
+def has_live_viewers():
+    """Return True when at least one client is streaming /live."""
+    with frame_lock:
+        return active_live_viewers > 0
+
+def resize_for_preview(frame, max_width):
+    """Return a copy scaled to at most max_width pixels wide and its width scale."""
+    h, w = frame.shape[:2]
+    if max_width <= 0 or w <= max_width:
+        return frame.copy(), 1.0
+    pw, ph = max_width, max(1, int(round(h * (max_width / float(w)))))
+    return cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA), pw / float(w)
+
+def render_preview_if_due(frame, tracks, fps_val, t_now, last_pv_t, has_viewer):
+    """Draw tracks and encode a <=640px JPEG at <=LIVE_PREVIEW_FPS only while watched."""
+    if not has_viewer or (last_pv_t >= 0.0 and 0.0 <= (t_now - last_pv_t) < (1.0 / LIVE_PREVIEW_FPS)):
+        return last_pv_t, None
+    t_dr = time.perf_counter()
+    preview, scale = resize_for_preview(frame, LIVE_PREVIEW_MAX_WIDTH)
+    draw_cached_tracks(preview, tracks, scale); draw_fps(preview, fps_val)
+    prof_add("draw", time.perf_counter() - t_dr)
+    t_jpg = time.perf_counter()
+    encoded_ok, jpeg_buffer = cv2.imencode(".jpg", preview)
+    prof_add("JPEG", time.perf_counter() - t_jpg)
+    return t_now, (jpeg_buffer.tobytes() if encoded_ok else None)
+
+def set_latest_jpeg(jpeg):
+    """Store encoded preview JPEG bytes cleanly under frame_lock."""
+    global latest_jpeg_bytes
+    if jpeg is not None:
+        with frame_lock:
+            latest_jpeg_bytes = jpeg
 
 def read_frames_loop(capture, is_rtsp, stop_event=None):
     """Continuously drain the camera/RTSP buffer so frames never pixelate or lag."""
@@ -1576,7 +1623,7 @@ def video_loop(source, stop_event=None):
     """Run face recognition in the background and update the latest JPEG frame."""
     detector, recognizer, known_people, unknown_people, unknown_clothes, is_rtsp, clip_duration = setup_video_state(source, stop_event)
     stream_start, last_seen, unknown_seen, tracks, motion_state = time.time(), {}, {}, [], {}
-    fps_count, window_start, fps, raw_count, last_merge, last_h, h_count = 0, time.time(), 0.0, 0, 0.0, time.time(), 0
+    fps_count, window_start, fps, raw_count, last_merge, last_h, h_count, last_pv_t = 0, time.time(), 0.0, 0, 0.0, time.time(), 0, -1.0
     while not stream_ended and (stop_event is None or not stop_event.is_set()):
         frame, frame_t, _ = next_raw_frame()
         if frame is None:
@@ -1585,22 +1632,25 @@ def video_loop(source, stop_event=None):
         clip_seconds = (time.time() - stream_start) % max(clip_duration, 1.0) if is_rtsp else (time.time() - stream_start)
         if (raw_count - 1) % ANALYSE_EVERY_N_FRAMES == 0:
             apply_live_updates(known_people, unknown_people, unknown_clothes, tracks)
-            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state)
+            handle_frame(frame, detector, recognizer, known_people, unknown_people, unknown_clothes, unknown_seen, last_seen, tracks, clip_seconds, motion_state, False)
             last_merge = run_periodic_merge(clip_seconds, last_merge, unknown_people, unknown_clothes, tracks)
             last_h, h_count = maybe_print_health(stream_start, last_h, h_count + 1, frame_t, tracks)
-        else:
-            draw_cached_tracks(frame, tracks)
         fps_count, window_start, fps = report_fps(fps_count + 1, window_start, fps)
-        draw_fps(frame, fps); update_latest_jpeg(frame)
+        last_pv_t, jpeg = render_preview_if_due(frame, tracks, fps, time.time(), last_pv_t, has_live_viewers())
+        set_latest_jpeg(jpeg)
 
 def generate_live_frames():
-    """Yield multipart JPEG frames continuously while live mode is active."""
-    while active_mode == "live":
-        with frame_lock:
-            jpeg = latest_jpeg_bytes
-        if jpeg is not None:
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
-        time.sleep(STREAM_SLEEP_SECONDS)
+    """Yield multipart JPEG frames at <=LIVE_PREVIEW_FPS while live mode is active."""
+    set_live_viewer(1)
+    try:
+        while active_mode == "live":
+            with frame_lock:
+                jpeg = latest_jpeg_bytes
+            if jpeg is not None:
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+            time.sleep(max(STREAM_SLEEP_SECONDS, 1.0 / LIVE_PREVIEW_FPS))
+    finally:
+        set_live_viewer(-1)
 
 def run_video_file_loop(capture, fps, total_frames, detector, recognizer, state, report_progress):
     """Analyse every Nth frame of capture, run periodic merges, and report progress."""
@@ -2044,9 +2094,9 @@ def print_profile_env():
     for line in extract_opencv_build_lines():
         print(line)
 
-def run_profile_loop(capture, fps, detector, recognizer, state):
+def run_profile_loop(capture, fps, detector, recognizer, state, preview=False):
     """Run full live-equivalent per-frame pipeline over capture and time each stage."""
-    video_frames, analysed_frames, last_merge = 0, 0, 0.0
+    video_frames, analysed_frames, last_merge, last_pv_t = 0, 0, 0.0, -1.0
     while True:
         t0 = time.perf_counter()
         read_ok, frame = capture.read()
@@ -2058,10 +2108,7 @@ def run_profile_loop(capture, fps, detector, recognizer, state):
             analysed_frames += 1
             step_frame_pipeline(frame, clip_s, detector, recognizer, state, draw=False, save_appearances=True)
             last_merge = run_periodic_merge(clip_s, last_merge, state["unknown"], state["clothes"], state["tracks"])
-        t_dr = time.perf_counter()
-        draw_cached_tracks(frame, state["tracks"]); draw_fps(frame, 0.0)
-        prof_add("draw", time.perf_counter() - t_dr)
-        t_jpg = time.perf_counter(); cv2.imencode(".jpg", frame); prof_add("JPEG", time.perf_counter() - t_jpg)
+        last_pv_t, _ = render_preview_if_due(frame, state["tracks"], 0.0, clip_s, last_pv_t, preview)
     return video_frames, analysed_frames
 
 def print_profile_extras(an_n, vid_s):
@@ -2089,7 +2136,7 @@ def print_profile_report(clip_path, video_frames, analysed_frames, fps, wall_s):
     print(f"{'Total wall CPU':<14} | {wall_s * MS_PER_SECOND / an_n:>19.2f} | {wall_ms_s:>15.2f} ({MS_PER_SECOND / max(wall_ms_s, 1e-6):.2f}x real-time)")
     print_profile_extras(an_n, vid_s)
 
-def run_profile(clip_name=None):
+def run_profile(clip_name=None, preview=False):
     """Profile one clip across all 9 R0 stages in a clean temporary directory."""
     global _prof
     target = clip_name or CLIP_FILE
@@ -2101,7 +2148,7 @@ def run_profile(clip_name=None):
         state = {"known": sync_known_people_to_db(KNOWN_FOLDER, detector, recognizer), "unknown": [], "clothes": [], "last_seen": {}, "appear_seen": {}, "tracks": [], "every_n": ANALYSE_EVERY_N_FRAMES}
         cap = open_video(target); fps = valid_video_fps(cap)
         t_start = time.perf_counter()
-        video_frames, analysed_frames = run_profile_loop(cap, fps, detector, recognizer, state)
+        video_frames, analysed_frames = run_profile_loop(cap, fps, detector, recognizer, state, preview)
         wall_s = time.perf_counter() - t_start; cap.release()
         print_profile_env(); print_profile_report(target, video_frames, analysed_frames, fps, wall_s)
     finally:
@@ -2131,7 +2178,7 @@ if __name__ == "__main__":
     elif "--measure" in sys.argv:
         run_measure(*parse_measure_args(sys.argv))
     elif "--profile" in sys.argv:
-        run_profile(parse_profile_clip(sys.argv))
+        run_profile(parse_profile_clip(sys.argv), "--preview" in sys.argv)
     elif "--review" in sys.argv:
         clip, _, _, confirm_n = parse_measure_args(sys.argv)
         run_review(clip, confirm_n)
